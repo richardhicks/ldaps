@@ -270,6 +270,7 @@ Changes to be aware of:
 
 ## Additional Resources
 
+- [Building a Highly Available LDAPS Service for Active Directory](https://directaccess.richardhicks.com/2026/12/02/highly-available-ldaps-active-directory/)
 - [Enable LDAP over SSL with a third-party certification authority](https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/enable-ldap-over-ssl-3rd-certification-authority)
 - [Richard M. Hicks Consulting Blog](https://directaccess.richardhicks.com/)
 - [LDAPS GitHub Repository](https://github.com/richardhicks/ldaps/)
