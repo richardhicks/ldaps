@@ -37,7 +37,7 @@
     The object identifier (OID) of the certificate template used to issue the LDAPS certificate. This value is passed to Update-DcLdapsCertificate.ps1 each time the task runs.
 
 .PARAMETER LdapsServiceName
-    The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. This value is passed to Update-DcLdapsCertificate.ps1 each time the task runs, and only certificates that include this name in the subject alternative name are bound. The domain controller's own fully qualified domain name is not required to be present on the certificate.
+    The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. This value is passed to Update-DcLdapsCertificate.ps1 each time the task runs, and only certificates that include this name in the subject alternative name are bound. Including the domain controller's own fully qualified domain name is also recommended, but Update-DcLdapsCertificate.ps1 does not check for it.
 
 .PARAMETER ScriptPath
     The path to Update-DcLdapsCertificate.ps1, or to the folder that contains it. The default is a file of that name in the same folder as this script. The file is copied to %ProgramFiles%\RMHCI\Scripts, so the original is not needed after the task is registered.
@@ -535,10 +535,10 @@ Finally {
 }
 
 # SIG # Begin signature block
-# MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk6wYJKoZIhvcNAQcCoIIk3DCCJNgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCDk8zNl+eD5OYB
-# BF2OG5OQJ8faYcpl6hjrtIK7CTcyFqCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBY8K0Jb3iIrWS9
+# Q3Z6+H7Gv/12McbxyzieVkUFOZmdMKCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -707,29 +707,29 @@ Finally {
 # 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
 # bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
 # 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
-# tf8R1hSjzSvdN8yWQPT9gzGCBJwwggSYAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# tf8R1hSjzSvdN8yWQPT9gzGCBJswggSXAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBCtrcXLGzFtFbjWp0UK0VX
-# oOXnC6XVFCl+Sf2zLMXzaTALBgcqhkjOPQIBBQAERzBFAiAqdBWx5/UOWZC97RnH
-# ufre4nh7REQtDgK65YYBn6K6fwIhAIXOjVCC/ZrgkGynsAez1uOSOa7IclBKChNA
-# Rtxj/aHaoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
-# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
-# dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
-# MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
-# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMzA0MjUxNVowLwYJ
-# KoZIhvcNAQkEMSIEIFX6D1k5ITZcEMx4MktA9VBGrY7jwqvuul0BfqNWaDoIMA0G
-# CSqGSIb3DQEBAQUABIICAHcTuJ6Dr7/QLI4uazU6YRcj9IAbYXb/zBijXxX+U5fN
-# VXqNBRVr3SzQxeqzLC0WuR4O2aO8KW9mrBcl3DMmG+eb9e+6Fvl5w7cGZ/pXImhD
-# NsUX/0VPFm+1JR9eMCCQk9UJydXvnkZ7/x0QJ+J+39JZvwfd83JdqnDjurvaSFB1
-# ReOYdzjkvGQ0Rc/7k0FJ9tdMfcfi67nFibtrho0FBygELZ4D4xXmmC05tcgF96ta
-# B6WYUrON5X6Kmg99Z7fD/rgFYY0lo50Wzal3LpsGlwxVRtlpoT0N6JE0aazEKspj
-# sqnGAMZTL2T3c7+NVwhfrRzew+ExHpSuCMvweP7ZPfx3LKVjP6I4Y5D3ml469xvR
-# gmqmdoX3MlaVzy3yibtpDFstPZScuXj7Su58iuWLVXqVGpSOZ8vmNq7BsVaQhhtI
-# yD+DpYNfhBcUM96zDDc1kvzxVwjQCoKFYOoHuELFDYSeeXlHiAW8h6P37WbCluA9
-# 3jORgssLkX21UGNLtDrvF0tSLFLfK1uRd7ZddHI9WMkIkUz+ZsnxvmKDNzGHY+dX
-# bjrwCKRSVyFgicoj++1RyOeDy7mZRFsB/qTiu61pcUJrjAsfhwOzAQw7nBUUG6sY
-# ZOIn9cEC3FlG88pXWnYvYDB0Wv+Tz1TJO/p8KkvOqHgiSU2u+DK4tvhS/yCfqA04
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBM711aIaPHSTxOGQm5+hYQ
+# W/g3HKVcDXxvW1oAgcLf7jALBgcqhkjOPQIBBQAERjBEAiB+fnAQLgi8BxV7pBXp
+# 30Wk2HPTHwgP43CigCfnL+kmEAIgPyjfuvz79n1GvEs2darUTR9qrrxaPSHnRQMy
+# FSmfLXehggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQG
+# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
+# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
+# AhAIT9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkD
+# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMjIzMDUxMTI2WjAvBgkq
+# hkiG9w0BCQQxIgQgSEKJF/y2g9F5N8P1zTgF+AyrwmG1XzHSV0eEsqeV+XYwDQYJ
+# KoZIhvcNAQEBBQAEggIAEctOtoKyfMB4sfiB7L3YDFGBmvM4mRZFHqU2sYldIvnr
+# xzpJNOaHXsk988KzJFfjEW1LW2jJTshz897bvUycGIloDC2nUwCCE55yl+7s9xuE
+# ZHO2DwtWEQ3tFO85mBhCXNzpv7KlS9dGrFld/x6ZxqKsYvCeAdDRJ+m3+SNcE9ka
+# tHai32jkUgfvo871RIum0Stty3cKcergmpu05BiLI2gT/WzLsT7lXm8pN9YDDxJn
+# yt5+lZqxU56KzdVIyEMn0g2jc3lBOKCTGmwh8BRFtuvrnLT94d25IZXfs++bZwDB
+# XLktpHRuYd+bVjsT14VI3oTC+qqwNMfNrRIx8yytMEgku+SJmAffmz2gPonU1pme
+# wBHXX373r+yXU+ubE44Ijpu86KyGT9UBJGR6GXbOs5aBxSBCKwCJGs2rpOLSCghf
+# BelolQlBkSzIJyw8CW5gM7t9xj0IE427f80nMpOdnbJyEk3meYakCny1jWXw5yVV
+# pthey6WhKHlYl6MpcTPbiu6FvHneEiuldUVPetkxfBGT2LVcA/pnNsy1VC+SPLm6
+# 7Fjl0+3QAb3q559y8fOAOQv/AwB2N0VgFsfOX5RAQLARc4/I8rMR6Qqq7Qy/rDPI
+# a0sdEw0AuzaT5KyjbfVbJguyWaFy0vwQ+qg6dkA7nF4CLJ5Nl3sYUcD9044BrXc=
 # SIG # End signature block

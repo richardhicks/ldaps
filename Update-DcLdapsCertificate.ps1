@@ -4,7 +4,7 @@
     Binds the newest valid certificate issued from a specified certificate template and containing the LDAPS service name to the NTDS service certificate store on a domain controller deployed behind a load balancer for highly available LDAP over TLS (LDAPS).
 
 .DESCRIPTION
-    This script is intended for domain controllers deployed behind a load balancer to provide a highly available LDAPS service. Clients connect to a single LDAPS service name (for example, ldaps.lab.richardhicks.net) that resolves to the load balancer's virtual IP address, and the load balancer distributes connections across the domain controllers in the pool. For clients to validate the connection, every domain controller in the pool must serve a certificate that includes the LDAPS service name in the subject alternative name. The certificate is not required to include the domain controller's own fully qualified domain name.
+    This script is intended for domain controllers deployed behind a load balancer to provide a highly available LDAPS service. Clients connect to a single LDAPS service name (for example, ldaps.lab.richardhicks.net) that resolves to the load balancer's virtual IP address, and the load balancer distributes connections across the domain controllers in the pool. For clients to validate the connection, every domain controller in the pool must serve a certificate that includes the LDAPS service name in the subject alternative name. Including the domain controller's own fully qualified domain name is also recommended. Microsoft lists it as a requirement for LDAPS certificates, and clients that connect directly to a domain controller by name need it. This script does not check for that name.
 
     Active Directory Domain Services (AD DS) preferentially uses certificates in the NTDS service's personal certificate store for LDAPS. Certificates enrolled or renewed through autoenrollment land in the local machine personal store, not the NTDS store, so they are not used for LDAPS until they are copied there. This script automates that step so LDAPS certificates can be renewed without manual intervention.
 
@@ -45,7 +45,7 @@
     The object identifier (OID) of the certificate template used to issue the LDAPS certificate. The template OID can be found in the Certificate Templates console (certtmpl.msc) on the Extensions tab of the template under Certificate Template Information, or by running Get-CertificateTemplate from the ADCSTools module.
 
 .PARAMETER LdapsServiceName
-    The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. Only certificates that include this name in the subject alternative name are considered for binding. The domain controller's own fully qualified domain name is not required to be present on the certificate. Specify internationalized names in Punycode format.
+    The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. Only certificates that include this name in the subject alternative name are considered for binding. Including the domain controller's own fully qualified domain name is also recommended, but this script does not check for it. Specify internationalized names in Punycode format.
 
 .PARAMETER KeepExisting
     Keeps other certificates in the NTDS service store. By default, all certificates other than the selected certificate are removed. When more than one certificate is present, AD DS may serve a certificate other than the selected one, in which case the script reports a warning.
@@ -551,8 +551,8 @@ Function Request-LdapsCertificateReload {
     Param ()
 
     $RootDse = [adsi]'LDAP://localhost/RootDSE'
-    $RootDse.Put('renewServerCertificate', 1)
-    $RootDse.SetInfo()
+    [void]$RootDse.Put('renewServerCertificate', 1)
+    [void]$RootDse.SetInfo()
     Write-Verbose 'AD DS server certificate reload requested.'
 
 }
@@ -1079,10 +1079,10 @@ Finally {
 Exit $ExitCode
 
 # SIG # Begin signature block
-# MIIk7QYJKoZIhvcNAQcCoIIk3jCCJNoCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk6wYJKoZIhvcNAQcCoIIk3DCCJNgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC6ZsONEhYM8O9g
-# WXHw+BqFqGwNaBOrHLO8eoqnp7ZAM6CCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBAZQ07H7U1Aw8D
+# o9FX88vjkxSFiyd23eBkUUwTJ2gAXaCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1251,30 +1251,29 @@ Exit $ExitCode
 # 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
 # bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
 # 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
-# tf8R1hSjzSvdN8yWQPT9gzGCBJ0wggSZAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# tf8R1hSjzSvdN8yWQPT9gzGCBJswggSXAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAjP+vWWGwS+MiszZqMPHr+
-# pDDUzhHM6DCev0eC+NQgDTALBgcqhkjOPQIBBQAESDBGAiEArvWmEhHEK2C+OUy1
-# budprbL9ifUGAQvTxnghiemjMF0CIQDnBV4brqUL4OcrQKZryjRZEEC7f/Evw25j
-# uU6d0y9rHaGCAyYwggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNV
-# BAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNl
-# cnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBD
-# QTECEAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0B
-# CQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEPFw0yNjEyMjMwNDI0NDVaMC8G
-# CSqGSIb3DQEJBDEiBCACbvSJQ7trE4t3qa0PeXo01gfTbcaZgORK+TDz6OvYcjAN
-# BgkqhkiG9w0BAQEFAASCAgB/7JM46GJvNJwCEF3uNqueO47nIDz0JJNm5hWwVLyO
-# cwZE5hIK6p9gsSOoJYwsF1eHuHJE1xZhtFDO/1bt4bAXO84BgIhViENvmh/336Xp
-# dj99ZYZ217SQ9c3z4AtuxkAP4mhluiRXNWVdS2btZuXc6HpVRMRFErgSzfW6qmlc
-# dRl2QWAyVXQvSyN3390RDndFaNC4NJc0H2lPOUkAqOexN3/rXZgh0jVAiXPxEtlm
-# mdwg7cDpZ8Rsxc0VHbZsktJexq4+YvkIVXeRNV+R18PYGGCLd23K4P71bJ9moXh7
-# oY2fXU2iVnyKtSreL5e4JxSnqmpjE/cX6yXPBzfEG/WmEIXW54UaXcECPBVmtYDm
-# JiC2cDGQ9IvIN/I0Cj6X2HkVCyTu8251Fti+XNSLqNG99wwUldEnBS4rfyJ8c+Ys
-# Bbt9pEUrQDr9WULHMj1BnPt+EKC+Xo3eQVAPrLbNGhshrDGCPg+1mbkhfBlyZMe3
-# cFeTSY4VwQ+qQPXDVw+MFct/eMtNA5Tj2F5WV7Mq6l4cnJ/7bZVveQpOBIXbgLyv
-# cAa4EYIZkq21GkNQ/kbkMWPcKmjwRIXXSRFpeY08C9Ru3yVM73bzjSzcgbpFDUUs
-# P/1M1vVF8xOTQKsUQFRfcBcA659AXYCeYYceUsU9ikvfG7pQjPS0wNVySeFMk0iv
-# iw==
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDwWVccMJeGV+JWbyH6dKaz
+# d4fKzRkF2tIBuzjvAN10NjALBgcqhkjOPQIBBQAERjBEAiB2MwVT4sFVRo4HI1ag
+# JNsgd+wHoDc4vrYSMX4kA5RIuQIgZAurVF7Xe5yzqeyVgc6szEPf36giDrYkzXhX
+# VUulS0uhggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQG
+# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
+# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
+# AhAIT9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkD
+# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMjIzMDUxMTI2WjAvBgkq
+# hkiG9w0BCQQxIgQgrLWAB/nwutwJY+gJQkIhyDTIlgikAaA3fwcleKszzUswDQYJ
+# KoZIhvcNAQEBBQAEggIAkwnfz/tgELC5/QBcSp8Aqpha6nogRVlLQLfFVJ+E78Vy
+# JPmLaEPt8neKBG/6xDUyQ+ZFsT72e3o2+H3r+wdWVvGcYA4He7KPl05iKsWos9Ty
+# Ufmknk5iZbXDAOnYo+fDubLAQPP4b+1rz7LG2VUoI3UiShnuUn7f9dPrYvtoBlL2
+# zVunaTcCfE+IpjgBRrRh+GzrYc2l6tXX4Xk7gFxeJ0NRvb/LrA0eVRxiNDjjMxRB
+# X/Vk9EQ4EbhMXQDFtQHQMSwzYcE5bZRXWQh6okvwWt+/7LQxw7BGUlUDS6KbtA4E
+# ZNctUbf5gs+87ehQehHCd9WmKehWS1s3aZEVmNxX6VgGpyJMvOs7LUPmpbo8bmT7
+# 0P6DxkI1z9GyZJBcgsmDoIkNj1X+Mkjka4N+xOvntKat4VN6juhW8sTRco5/Z4uo
+# kiyOV7Fp4yJ3xd2f+HF2ZC/qVYeqw5TzmUs9UkleiJbLS6X8YgI8BtbryUT8qaMv
+# +Kca0tsbuoaFB8rhR+x9PkY7/bswjM25rkd2COvWI+bBK253iuva1quyf4M93zyq
+# UodZPaE+dxn6Gw/aMApxilTcbL97XFIZ2ffpC/tRWitLGRg2koGKMQekzwQG3hv2
+# 2NTQA8ZuTSwwz2BWBOE2ue/xBLhorNrxlNQ99UCBRYSkorNXunIn8PV6L4trDTc=
 # SIG # End signature block

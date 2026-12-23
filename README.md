@@ -8,7 +8,7 @@ Automates binding autoenrolled certificates to the NTDS service certificate stor
 
 Active Directory Domain Services (AD DS) preferentially uses certificates in the NTDS service's personal certificate store for LDAPS. Certificates enrolled or renewed through autoenrollment land in the local machine personal store, not the NTDS store, so they are not used for LDAPS until they are copied there. Left unattended, a renewed certificate sits unused while LDAPS continues to serve the expiring one.
 
-These scripts are designed for domain controllers placed behind a load balancer to provide a highly available LDAPS service. In that design, clients connect to a single LDAPS service name (for example, `ldaps.lab.richardhicks.net`) that resolves to the load balancer's virtual IP address rather than to an individual domain controller. Every domain controller in the pool must therefore present a certificate that includes the LDAPS service name in the subject alternative name. That certificate is typically issued from a dedicated template alongside the default domain controller certificate, leaving multiple server authentication certificates in the local machine store. The scripts select the certificate by template and by the presence of the LDAPS service name, so each domain controller consistently serves the certificate the load balancer and its clients expect. The domain controller's own FQDN is not required to be present on the certificate.
+These scripts are designed for domain controllers placed behind a load balancer to provide a highly available LDAPS service. In that design, clients connect to a single LDAPS service name (for example, `ldaps.lab.richardhicks.net`) that resolves to the load balancer's virtual IP address rather than to an individual domain controller. Every domain controller in the pool must therefore present a certificate that includes the LDAPS service name in the subject alternative name. That certificate is typically issued from a dedicated template alongside the default domain controller certificate, leaving multiple server authentication certificates in the local machine store. The scripts select the certificate by template and by the presence of the LDAPS service name, so each domain controller consistently serves the certificate the load balancer and its clients expect. Include the domain controller's own FQDN in the certificate as well. Microsoft lists it as a requirement for LDAPS certificates, and clients that connect directly to a domain controller by name need it. In testing, AD DS served a certificate from the NTDS store without it, so the scripts do not check for this name.
 
 Two scripts work together to close that gap:
 
@@ -23,12 +23,26 @@ Two scripts work together to close that gap:
 
 - Windows Server domain controller with Windows PowerShell 5.1. PowerShell 7 is not supported
 - Must be run as Administrator
-- A version 2 or later certificate template configured for domain controller LDAPS that includes the Server Authentication enhanced key usage and the LDAPS service name (for example, `ldaps.lab.richardhicks.net`) in the subject alternative name so clients connecting through the load balancer can validate the certificate. The domain controller's own FQDN is not required by the scripts, but it may be included if clients also connect to individual domain controllers by name
+- A version 2 or later certificate template configured for domain controller LDAPS that includes the Server Authentication enhanced key usage and allows both of the following names in the subject alternative name:
+  - The LDAPS service name (for example, `ldaps.lab.richardhicks.net`), so clients connecting through the load balancer can validate the certificate
+  - The domain controller's own FQDN (for example, `dc1.lab.richardhicks.net`), which is recommended but not checked by the scripts
 - A DNS record for the LDAPS service name that resolves to the load balancer's virtual IP address
 - Certificate autoenrollment configured so domain controllers enroll and renew certificates from that template
 - Certificate revocation information (CRL or OCSP) that is reachable from the domain controller
 
 No additional PowerShell modules are required.
+
+### Certificate Names
+
+The LDAPS service name is the only name supplied to the scripts, and the only one they check for. The other names are specified when the certificate is requested. The certificate in the NTDS store is used for every LDAPS connection to the domain controller, not only load balanced connections, so include every name clients use to connect.
+
+| Name | Example | Purpose |
+|------|---------|---------|
+| LDAPS service FQDN | `ldaps.lab.richardhicks.net` | Required by the scripts. Used by clients connecting through the load balancer |
+| Domain controller FQDN | `dc1.lab.richardhicks.net` | Recommended. Used by clients connecting directly to a domain controller |
+| Domain FQDN | `lab.richardhicks.net` | Optional. Used by clients configured with the domain name as the LDAP server |
+| Domain controller hostname | `dc1` | Optional. Used by clients connecting with the short name |
+| LDAPS service short name | `ldaps` | Optional. Used by clients connecting with the short service name |
 
 ## Quick Start
 
@@ -229,7 +243,7 @@ Changes to be aware of:
 - Event 2002 means AD DS was still serving another certificate after repeated checks. If it continues after the next run, verify that the selected certificate is the only one in the NTDS service store.
 - `Update-DcLdapsCertificate.ps1` compiles a small helper each time it runs to access the NTDS service store. If application control, such as App Control for Business (WDAC), is enforced, the policy must trust the certificate used to sign the script.
 - Both scripts restrict access to `%ProgramData%\RMHCI` and its `PowerShell` subfolder to SYSTEM and Administrators. Any other scripts that write to these folders must run elevated.
-- If clients also connect to individual domain controllers by name over LDAPS, include the domain controller's FQDN in the certificate template so those connections validate. The scripts do not enforce this.
+- If clients also connect to individual domain controllers by name over LDAPS, the certificate must include the domain controller's own FQDN for those connections to validate. The scripts do not enforce this.
 
 ## Additional Resources
 
