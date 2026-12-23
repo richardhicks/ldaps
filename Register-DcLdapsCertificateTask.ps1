@@ -19,9 +19,10 @@
     The following actions are performed:
 
     - Verifies that the computer is a domain controller and that Update-DcLdapsCertificate.ps1 exists at the specified path. Also verifies that Update-DcLdapsCertificate.ps1 supports the requested parameters and does not depend on additional PowerShell modules, and, if a template name is specified, that the template exists in Active Directory.
+    - Checks the signature of Update-DcLdapsCertificate.ps1. If it is not valid, the script reports a warning, or terminates without making changes if -RequireValidSignature is specified.
     - Ensures the Microsoft-Windows-CertificateServicesClient-Lifecycle-System/Operational event log is enabled. This log is the source of the certificate events and is enabled by default, but is re-enabled if it has been turned off.
     - If -EnableAutoEnrollmentLogging is specified, sets the AEEventLogLevel registry value to 0 so autoenrollment writes detailed events to the Application log. This does not affect the trigger but provides a record of each autoenrollment pass for troubleshooting.
-    - Copies Update-DcLdapsCertificate.ps1 to %ProgramFiles%\RMHCI\Scripts, where only administrators can change it, and warns if the copy does not have a valid signature. The task runs this copy. To deploy a new version of Update-DcLdapsCertificate.ps1, run this script again.
+    - Copies Update-DcLdapsCertificate.ps1 to %ProgramFiles%\RMHCI\Scripts, where only administrators can change it. The task runs this copy. To deploy a new version of Update-DcLdapsCertificate.ps1, run this script again.
     - Registers the scheduled task to run as SYSTEM with highest privileges, using Windows PowerShell to execute Update-DcLdapsCertificate.ps1 with the specified certificate template and LDAPS service name. Update-DcLdapsCertificate.ps1 writes its own transcript log with verbose output enabled by default, so no additional logging parameters are passed. An existing task with the same name is replaced.
 
     Because certificate installation events are also raised when a certificate is installed manually, the task can run in response to a manual installation of a qualifying certificate. Update-DcLdapsCertificate.ps1 is idempotent and only binds a certificate issued from the specified template that includes the LDAPS service name, so the certificate bound for LDAPS does not change unless the installed certificate qualifies.
@@ -46,7 +47,13 @@
     The name of the scheduled task. The default is 'Update DC LDAPS Certificate'. The task is created in the root task folder, and an existing task with the same name is replaced.
 
 .PARAMETER KeepExisting
-    Passes -KeepExisting to Update-DcLdapsCertificate.ps1 so other certificates in the NTDS service store are not removed. Requires Update-DcLdapsCertificate.ps1 version 2.0 or later.
+    Passes -KeepExisting to Update-DcLdapsCertificate.ps1 so other certificates in the NTDS service store are not removed. AD DS may continue to serve one of the other certificates, in which case event 2002 is logged on every run until they are removed. Requires Update-DcLdapsCertificate.ps1 version 2.0 or later.
+
+.PARAMETER ExpirationWarningDays
+    Passes -ExpirationWarningDays to Update-DcLdapsCertificate.ps1, which reports a warning when the selected certificate expires within this number of days. Specify 0 to disable the warning. If this parameter is not specified, the default in Update-DcLdapsCertificate.ps1 is used. Requires Update-DcLdapsCertificate.ps1 version 2.1 or later.
+
+.PARAMETER RequireValidSignature
+    Terminates without making changes if Update-DcLdapsCertificate.ps1 does not have a valid signature. By default, only a warning is reported. A signature is valid if it was created by any publisher this computer trusts, not only the author of the script. The signature is checked when the task is registered, not each time the task runs.
 
 .PARAMETER EnableAutoEnrollmentLogging
     Enables detailed autoenrollment logging in the Application log. This is a machine-wide setting that affects all certificate autoenrollment on the domain controller. It is not required for the scheduled task to work.
@@ -77,6 +84,11 @@
 
     Registers the scheduled task using the template OID instead of its name.
 
+.EXAMPLE
+    .\Register-DcLdapsCertificateTask.ps1 -TemplateName 'LDAPS' -LdapsServiceName 'ldaps.lab.richardhicks.net' -ExpirationWarningDays 7 -RequireValidSignature
+
+    Registers the scheduled task only if Update-DcLdapsCertificate.ps1 has a valid signature. Each time the task runs, a warning is reported if the selected certificate expires within seven days.
+
 .LINK
     https://github.com/richardhicks/ldaps/blob/master/Register-DcLdapsCertificateTask.ps1
 
@@ -87,9 +99,9 @@
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        2.0
+    Version:        2.1
     Creation Date:  September 21, 2026
-    Last Updated:   December 22, 2026
+    Last Updated:   December 23, 2026
     Author:         Richard Hicks
     Organization:   Richard M. Hicks Consulting, Inc.
     Contact:        rich@richardhicks.com
@@ -127,11 +139,19 @@ Param (
 
     [switch]$KeepExisting,
 
+    [ValidateRange(0, 3650)]
+    [int]$ExpirationWarningDays,
+
+    [switch]$RequireValidSignature,
+
     [switch]$EnableAutoEnrollmentLogging
 
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Recorded in the transcript to identify which version of the script ran. Must match the version in the comment-based help.
+$ScriptVersion = '2.1'
 
 # Tests whether a certificate template with the specified name or display name exists in this domain controller's copy of Active Directory
 Function Test-CertificateTemplate {
@@ -250,6 +270,7 @@ Try {
 
     [void](Start-Transcript -Path $LogFile -WhatIf:$false -Confirm:$false)
     $TranscriptStarted = $true
+    Write-Verbose "Register-DcLdapsCertificateTask version $ScriptVersion starting."
 
     # The NTDS service certificate store is only meaningful on a domain controller (ProductType 2)
     If ((Get-CimInstance -ClassName Win32_OperatingSystem).ProductType -ne 2) {
@@ -284,6 +305,12 @@ Try {
 
     }
 
+    If ($PSBoundParameters.ContainsKey('ExpirationWarningDays')) {
+
+        $RequiredParameters += 'ExpirationWarningDays'
+
+    }
+
     $ScriptAst = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$null)
     $SupportedParameters = @($ScriptAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
     $MissingParameters = @($RequiredParameters | Where-Object { $SupportedParameters -notcontains $_ })
@@ -298,6 +325,27 @@ Try {
     If ($ScriptAst.ScriptRequirements.RequiredModules.Count -gt 0) {
 
         Throw "'$ScriptPath' requires the following module(s): $($ScriptAst.ScriptRequirements.RequiredModules.Name -join ', '). Use Update-DcLdapsCertificate.ps1 version 2.0 or later, which does not require any modules. No changes were made."
+
+    }
+
+    # The task bypasses execution policy, so an invalid signature does not prevent the script from running. Check it before any changes are made so a modified or unsigned script is noticed.
+    $Signature = Get-AuthenticodeSignature -LiteralPath $ScriptPath
+
+    If ($Signature.Status -eq 'Valid') {
+
+        Write-Verbose "'$ScriptPath' has a valid signature from '$($Signature.SignerCertificate.Subject)'."
+
+    }
+
+    ElseIf ($RequireValidSignature) {
+
+        Throw "'$ScriptPath' does not have a valid signature ($($Signature.Status)) and RequireValidSignature was specified. No changes were made."
+
+    }
+
+    Else {
+
+        Write-Warning "'$ScriptPath' does not have a valid signature ($($Signature.Status))."
 
     }
 
@@ -383,7 +431,41 @@ Try {
     ElseIf ($PSCmdlet.ShouldProcess($InstalledScript, "Install update script from '$ScriptPath'")) {
 
         [void](New-Item -Path $InstallPath -ItemType Directory -Force -Confirm:$false)
-        Copy-Item -LiteralPath $ScriptPath -Destination $InstalledScript -Force -Confirm:$false
+
+        # Copy to a temporary file in the protected folder first. An existing task runs the installed script, so it must not be replaced until the copy is known to be acceptable.
+        $StagedScript = Join-Path -Path $InstallPath -ChildPath "Update-DcLdapsCertificate.$([guid]::NewGuid()).ps1"
+
+        Try {
+
+            Copy-Item -LiteralPath $ScriptPath -Destination $StagedScript -Force -Confirm:$false
+
+            # The original could have changed after it was checked, so check the copy that will be installed
+            If ($RequireValidSignature) {
+
+                $StagedSignature = Get-AuthenticodeSignature -LiteralPath $StagedScript
+
+                If ($StagedSignature.Status -ne 'Valid') {
+
+                    Throw "The copy of '$ScriptPath' does not have a valid signature ($($StagedSignature.Status)) and RequireValidSignature was specified. The installed script was not replaced and the scheduled task was not registered."
+
+                }
+
+            }
+
+            Move-Item -LiteralPath $StagedScript -Destination $InstalledScript -Force -Confirm:$false
+
+        }
+
+        Finally {
+
+            If (Test-Path -LiteralPath $StagedScript) {
+
+                Remove-Item -LiteralPath $StagedScript -Force -Confirm:$false
+
+            }
+
+        }
+
         Write-Verbose "Copied '$ScriptPath' to '$InstalledScript'."
 
     }
@@ -391,19 +473,6 @@ Try {
     ElseIf (-not $WhatIfPreference) {
 
         Throw "The update script was not copied to '$InstalledScript'. The scheduled task was not registered."
-
-    }
-
-    # The task bypasses execution policy, so an invalid signature does not prevent it from running. Warn so a modified or unsigned script is noticed.
-    If (Test-Path -LiteralPath $InstalledScript) {
-
-        $Signature = Get-AuthenticodeSignature -LiteralPath $InstalledScript
-
-        If ($Signature.Status -ne 'Valid') {
-
-            Write-Warning "'$InstalledScript' does not have a valid signature ($($Signature.Status))."
-
-        }
 
     }
 
@@ -450,6 +519,12 @@ Try {
     If ($KeepExisting) {
 
         $Argument += ' -KeepExisting'
+
+    }
+
+    If ($PSBoundParameters.ContainsKey('ExpirationWarningDays')) {
+
+        $Argument += " -ExpirationWarningDays $ExpirationWarningDays"
 
     }
 
@@ -535,10 +610,10 @@ Finally {
 }
 
 # SIG # Begin signature block
-# MIIk6wYJKoZIhvcNAQcCoIIk3DCCJNgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBY8K0Jb3iIrWS9
-# Q3Z6+H7Gv/12McbxyzieVkUFOZmdMKCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBNkzyAG2VW51JV
+# BHFU9Csioc0aaCBZ0YecOAxhsFHS7qCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -707,29 +782,29 @@ Finally {
 # 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
 # bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
 # 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
-# tf8R1hSjzSvdN8yWQPT9gzGCBJswggSXAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# tf8R1hSjzSvdN8yWQPT9gzGCBJwwggSYAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBM711aIaPHSTxOGQm5+hYQ
-# W/g3HKVcDXxvW1oAgcLf7jALBgcqhkjOPQIBBQAERjBEAiB+fnAQLgi8BxV7pBXp
-# 30Wk2HPTHwgP43CigCfnL+kmEAIgPyjfuvz79n1GvEs2darUTR9qrrxaPSHnRQMy
-# FSmfLXehggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQG
-# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
-# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
-# AhAIT9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkD
-# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMjIzMDUxMTI2WjAvBgkq
-# hkiG9w0BCQQxIgQgSEKJF/y2g9F5N8P1zTgF+AyrwmG1XzHSV0eEsqeV+XYwDQYJ
-# KoZIhvcNAQEBBQAEggIAEctOtoKyfMB4sfiB7L3YDFGBmvM4mRZFHqU2sYldIvnr
-# xzpJNOaHXsk988KzJFfjEW1LW2jJTshz897bvUycGIloDC2nUwCCE55yl+7s9xuE
-# ZHO2DwtWEQ3tFO85mBhCXNzpv7KlS9dGrFld/x6ZxqKsYvCeAdDRJ+m3+SNcE9ka
-# tHai32jkUgfvo871RIum0Stty3cKcergmpu05BiLI2gT/WzLsT7lXm8pN9YDDxJn
-# yt5+lZqxU56KzdVIyEMn0g2jc3lBOKCTGmwh8BRFtuvrnLT94d25IZXfs++bZwDB
-# XLktpHRuYd+bVjsT14VI3oTC+qqwNMfNrRIx8yytMEgku+SJmAffmz2gPonU1pme
-# wBHXX373r+yXU+ubE44Ijpu86KyGT9UBJGR6GXbOs5aBxSBCKwCJGs2rpOLSCghf
-# BelolQlBkSzIJyw8CW5gM7t9xj0IE427f80nMpOdnbJyEk3meYakCny1jWXw5yVV
-# pthey6WhKHlYl6MpcTPbiu6FvHneEiuldUVPetkxfBGT2LVcA/pnNsy1VC+SPLm6
-# 7Fjl0+3QAb3q559y8fOAOQv/AwB2N0VgFsfOX5RAQLARc4/I8rMR6Qqq7Qy/rDPI
-# a0sdEw0AuzaT5KyjbfVbJguyWaFy0vwQ+qg6dkA7nF4CLJ5Nl3sYUcD9044BrXc=
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAlX4IUe0kStP6YOjb5l2av
+# PMeZnyIZvAthpi4a8Sl6JzALBgcqhkjOPQIBBQAERzBFAiAYN5eWgg6xlRn6aS65
+# 1HF3B23JZE6YVzsbg8dSsoLIUQIhAKxcm8Hb/uncz1SO1z51iwJ+fNY9P2EZHDA5
+# n6sOzlQqoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
+# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
+# dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
+# MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
+# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMzIxNDc1MFowLwYJ
+# KoZIhvcNAQkEMSIEIOGPm5EbGbdGn45FigiX4BmXW2vuk4Ta7KkGIwS7UahrMA0G
+# CSqGSIb3DQEBAQUABIICABp6OIf2x+Uvea0eQ22LtalNvv3Mn4ROSQ4Ap3v7IxqJ
+# WuWOCiNzCtDP3zQF87jGoabBWtBZyXHUv5IuwjMlPzvlH4SuAFmQC09pQY1FrYRK
+# Vjst0wPZRpBytG6FFQTxE4P4Iqf5CQDvTueavSLgC5Tidd1g4YXg+qkLEuddZfVs
+# E+t9KETtq142g0iPsdnVb3J2cDMq0MFQSxhMEsftXMTVHY0HESXp10cAkTOxX56o
+# YGk7qjoRpcolLI2VEJjB1TnDCFW/YIWGs/JYTEyktyuOOZmrYWwX+EYnt47zCYVk
+# 01/+QX22imTiF7u9BrPUJk5X+D/keHx/06gcq6ASYFFtt2sBF2X9nMyW8tTV2aQd
+# zjAj/ntpODnWeYFaE/cKA0FgF7kytms9+J1N3wXQlMLWrHlWWFir8Xqc+Nb6y0BV
+# EiPK0oJDCagviEN9bBMOlHywIcReLEpa/tDfErqySVSZ/2u0OWaCx/UOS4H7Rca6
+# UMPwiT3UUI3MbX0dLiIIeReqhl4mzfbX/UrNTNL4xKwXLwKnYdlTQmzRGgVup8XT
+# b2/5dBXCFFeDCJ1pAPLuQspEi4m8x0382868amo+XkbF1JfS3QxTZ3/08byJoDkr
+# ZxOI0WEY6UQ8HWI8jTT0wJpMRD4lSMr3bYUm+PjE9KZ4Ez13Iof5MNYN7pWSLWZ+
 # SIG # End signature block

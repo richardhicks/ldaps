@@ -12,6 +12,7 @@
 
     - If a template name is specified, looks up the template in Active Directory and resolves it to its object identifier (OID). The lookup is performed on each run.
     - Searches the local machine personal certificate store for certificates issued from the specified template. Only certificates that are time valid, have an associated private key, include the Server Authentication enhanced key usage, contain the LDAPS service name in the subject alternative name, and pass chain validation, including an online revocation check, are considered. The private key is tested by performing a signing operation. If more than one certificate qualifies, the most recently issued one is selected.
+    - Warns if the selected certificate expires within the number of days specified by -ExpirationWarningDays, which indicates that autoenrollment is not renewing the certificate or that the renewed certificate does not qualify.
     - Reads the certificates currently bound to the NTDS service store. If the selected certificate is already bound, the import step is skipped.
     - Imports the selected certificate into the NTDS service store and reads the store back to confirm the certificate was added. If verification fails, or the import is declined when using -Confirm, no existing certificates are removed.
     - Removes any other certificates from the NTDS service store unless -KeepExisting is specified.
@@ -34,6 +35,7 @@
     2002 (Warning) - LDAPS is serving a certificate other than the newly bound certificate.
     2003 (Warning) - Unable to complete a TLS handshake to verify the LDAPS certificate.
     2004 (Warning) - Unable to remove a previous certificate from the NTDS service store.
+    2005 (Warning) - The selected certificate expires soon. The event lists any other certificates issued from the template and the reason each was rejected.
     3000 (Error) - The script terminated with an error. No changes are made after this point. If no certificate qualified, the event lists each certificate issued from the template and the reason it was rejected.
 
     This script requires Administrator privileges and Windows PowerShell 5.1. No additional modules are required. Run it on each domain controller in the load balanced pool.
@@ -48,19 +50,22 @@
     The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. Only certificates that include this name in the subject alternative name are considered for binding. Including the domain controller's own fully qualified domain name is also recommended, but this script does not check for it. Specify internationalized names in Punycode format.
 
 .PARAMETER KeepExisting
-    Keeps other certificates in the NTDS service store. By default, all certificates other than the selected certificate are removed. When more than one certificate is present, AD DS may serve a certificate other than the selected one, in which case the script reports a warning.
+    Keeps other certificates in the NTDS service store. By default, all certificates other than the selected certificate are removed. When more than one certificate is present, AD DS may continue to serve a certificate other than the selected one, such as one that expires later. If so, event 2002 is logged and the script exits with code 2 on every run until the other certificates are removed.
+
+.PARAMETER ExpirationWarningDays
+    The number of days before the selected certificate expires to begin reporting a warning. The default is 14. Specify 0 to disable the warning. Use a value shorter than the renewal period of the certificate template, otherwise the warning is reported before autoenrollment is due to renew the certificate. Certificates with a short lifetime may require a lower value.
 
 .INPUTS
     None.
 
 .OUTPUTS
-    None. Progress is reported using Write-Verbose, which is enabled by default so the transcript is complete. Specify -Verbose:$false to suppress it. Warnings are issued if a certificate cannot be removed or if LDAPS is not yet serving the new certificate. A transcript of each run is written to %ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log, and key outcomes are written to the Application event log.
+    None. Progress is reported using Write-Verbose, which is enabled by default so the transcript is complete. Specify -Verbose:$false to suppress it. Warnings are issued if the selected certificate expires soon, if a certificate cannot be removed, or if LDAPS is not yet serving the new certificate. A transcript of each run is written to %ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log, and key outcomes are written to the Application event log.
 
     The script sets the following exit codes:
 
     0 - Completed successfully, or no changes were made because -WhatIf was used or the import was declined.
     1 - Terminated with an error.
-    2 - Completed with a problem. A previous certificate could not be removed, or LDAPS could not be verified to be serving the new certificate.
+    2 - Completed with a problem. The selected certificate expires soon, a previous certificate could not be removed, or LDAPS could not be verified to be serving the new certificate. An expiration warning does not affect the exit code when using -WhatIf.
 
 .EXAMPLE
     .\Update-DcLdapsCertificate.ps1 -TemplateName 'LDAPS' -LdapsServiceName 'ldaps.lab.richardhicks.net'
@@ -84,9 +89,9 @@
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        2.0
+    Version:        2.1
     Creation Date:  September 21, 2026
-    Last Updated:   December 22, 2026
+    Last Updated:   December 23, 2026
     Author:         Richard Hicks
     Organization:   Richard M. Hicks Consulting, Inc.
     Contact:        rich@richardhicks.com
@@ -115,7 +120,10 @@ Param (
     [ValidatePattern('^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$')]
     [string]$LdapsServiceName,
 
-    [switch]$KeepExisting
+    [switch]$KeepExisting,
+
+    [ValidateRange(0, 3650)]
+    [int]$ExpirationWarningDays = 14
 
 )
 
@@ -127,6 +135,9 @@ If (-not $PSBoundParameters.ContainsKey('Verbose')) {
     $VerbosePreference = 'Continue'
 
 }
+
+# Recorded in the transcript to identify which version of the script ran. Must match the version in the comment-based help.
+$ScriptVersion = '2.1'
 
 # Event source used for Application event log entries
 $EventSource = 'Update-DcLdapsCertificate'
@@ -751,7 +762,7 @@ Try {
     $DcFqdn = '{0}.{1}' -f $ComputerSystem.DNSHostName, $ComputerSystem.Domain
     $Now = Get-Date
 
-    Write-Verbose "Update-DcLdapsCertificate starting on $DcFqdn for LDAPS service name '$LdapsServiceName'."
+    Write-Verbose "Update-DcLdapsCertificate version $ScriptVersion starting on $DcFqdn for LDAPS service name '$LdapsServiceName'."
     Write-Verbose "Searching Cert:\LocalMachine\My for certificates issued from template $TemplateLabel valid for '$LdapsServiceName'."
 
     # Find all certificates issued from the specified template
@@ -764,7 +775,7 @@ Try {
 
     Write-Verbose "Found $($TemplateCertificates.Count) certificate(s) issued from template $TemplateLabel."
 
-    # Evaluate each certificate against the LDAPS requirements and record why any certificate is rejected so the log explains the outcome. The reasons are also collected so they can be included in the event log if no certificate qualifies.
+    # Evaluate each certificate against the LDAPS requirements and record why any certificate is rejected so the log explains the outcome. The reasons are also collected so they can be included in the event log if no certificate qualifies or the selected certificate expires soon.
     $Rejections = @()
     $Candidates = @(ForEach ($Certificate in $TemplateCertificates) {
 
@@ -840,6 +851,28 @@ Try {
     $NewNotAfter = $NewCertificate.NotAfter
 
     Write-Verbose "Selected certificate $NewThumbprint ($NewSubject) expiring $NewNotAfter."
+
+    # Autoenrollment should renew the certificate well before it expires. Warn if that has not happened, because the remaining checks succeed until the certificate expires. Any rejected certificates are included because a renewed certificate that does not qualify has the same effect.
+    If ($ExpirationWarningDays -gt 0 -and $NewNotAfter -le $Now.AddDays($ExpirationWarningDays)) {
+
+        $DaysRemaining = [math]::Floor(($NewNotAfter - $Now).TotalDays)
+        $ExpirationMessage = "Certificate $NewThumbprint ($NewSubject) expires $NewNotAfter ($DaysRemaining full day(s) remaining), and no newer certificate issued from template $TemplateLabel qualifies. Verify that autoenrollment is renewing the certificate."
+
+        If ($Rejections.Count -gt 0) {
+
+            $ExpirationMessage += "`r`n`r`n$($Rejections -join "`r`n")`r`n"
+
+        }
+
+        Write-ScriptEvent -EventId 2005 -EntryType Warning -Message $ExpirationMessage
+
+        If (-not $WhatIfPreference) {
+
+            $ExitCode = 2
+
+        }
+
+    }
 
     # Read the certificates currently bound to the service store.
     $ExistingCertificates = @(Get-ServiceStoreCertificate -ServiceName $ServiceName)
@@ -989,7 +1022,20 @@ Try {
 
             Else {
 
-                Write-ScriptEvent -EventId 2002 -EntryType Warning -Message "LDAPS on $DcFqdn is serving certificate $($ServedCertificate.Thumbprint) ($($ServedCertificate.Subject), expires $($ServedCertificate.NotAfter)) rather than $NewThumbprint. AD DS may need additional time to pick up the new certificate."
+                # Waiting does not help if AD DS prefers another certificate that was kept in the store
+                If ($KeepExisting -and @($ExistingThumbprints | Where-Object { $_ -ne $NewThumbprint }).Count -gt 0) {
+
+                    $ServedReason = "KeepExisting was specified and the $ServiceName service store contains other certificates, so AD DS may continue to serve one of them. If so, this event is logged on every run until the other certificates are removed."
+
+                }
+
+                Else {
+
+                    $ServedReason = 'AD DS may need additional time to pick up the new certificate.'
+
+                }
+
+                Write-ScriptEvent -EventId 2002 -EntryType Warning -Message "LDAPS on $DcFqdn is serving certificate $($ServedCertificate.Thumbprint) ($($ServedCertificate.Subject), expires $($ServedCertificate.NotAfter)) rather than $NewThumbprint. $ServedReason"
                 $ExitCode = 2
 
             }
@@ -1079,10 +1125,10 @@ Finally {
 Exit $ExitCode
 
 # SIG # Begin signature block
-# MIIk6wYJKoZIhvcNAQcCoIIk3DCCJNgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBAZQ07H7U1Aw8D
-# o9FX88vjkxSFiyd23eBkUUwTJ2gAXaCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAKcylpg75O0jQ6
+# BLmE3B9UVPeisGkTxjSKiN64oROp96CCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1251,29 +1297,29 @@ Exit $ExitCode
 # 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
 # bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
 # 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
-# tf8R1hSjzSvdN8yWQPT9gzGCBJswggSXAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# tf8R1hSjzSvdN8yWQPT9gzGCBJwwggSYAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCDwWVccMJeGV+JWbyH6dKaz
-# d4fKzRkF2tIBuzjvAN10NjALBgcqhkjOPQIBBQAERjBEAiB2MwVT4sFVRo4HI1ag
-# JNsgd+wHoDc4vrYSMX4kA5RIuQIgZAurVF7Xe5yzqeyVgc6szEPf36giDrYkzXhX
-# VUulS0uhggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQG
-# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
-# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
-# AhAIT9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkD
-# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMjIzMDUxMTI2WjAvBgkq
-# hkiG9w0BCQQxIgQgrLWAB/nwutwJY+gJQkIhyDTIlgikAaA3fwcleKszzUswDQYJ
-# KoZIhvcNAQEBBQAEggIAkwnfz/tgELC5/QBcSp8Aqpha6nogRVlLQLfFVJ+E78Vy
-# JPmLaEPt8neKBG/6xDUyQ+ZFsT72e3o2+H3r+wdWVvGcYA4He7KPl05iKsWos9Ty
-# Ufmknk5iZbXDAOnYo+fDubLAQPP4b+1rz7LG2VUoI3UiShnuUn7f9dPrYvtoBlL2
-# zVunaTcCfE+IpjgBRrRh+GzrYc2l6tXX4Xk7gFxeJ0NRvb/LrA0eVRxiNDjjMxRB
-# X/Vk9EQ4EbhMXQDFtQHQMSwzYcE5bZRXWQh6okvwWt+/7LQxw7BGUlUDS6KbtA4E
-# ZNctUbf5gs+87ehQehHCd9WmKehWS1s3aZEVmNxX6VgGpyJMvOs7LUPmpbo8bmT7
-# 0P6DxkI1z9GyZJBcgsmDoIkNj1X+Mkjka4N+xOvntKat4VN6juhW8sTRco5/Z4uo
-# kiyOV7Fp4yJ3xd2f+HF2ZC/qVYeqw5TzmUs9UkleiJbLS6X8YgI8BtbryUT8qaMv
-# +Kca0tsbuoaFB8rhR+x9PkY7/bswjM25rkd2COvWI+bBK253iuva1quyf4M93zyq
-# UodZPaE+dxn6Gw/aMApxilTcbL97XFIZ2ffpC/tRWitLGRg2koGKMQekzwQG3hv2
-# 2NTQA8ZuTSwwz2BWBOE2ue/xBLhorNrxlNQ99UCBRYSkorNXunIn8PV6L4trDTc=
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAMk3h4HmCSUutFPwcjCZZW
+# SwCm+uwimcDSNtnZyCs8JjALBgcqhkjOPQIBBQAERzBFAiEAhfwYHnec+SvyIDLY
+# YPTPezqXesWy1Obi7ScCwNhbC7MCIHOm832ys/HDbQDxJ5aU3XG2UueZK54wmXIR
+# jiVgaZpGoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
+# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
+# dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
+# MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
+# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMzIxNDc1MFowLwYJ
+# KoZIhvcNAQkEMSIEIP7u2UfzijOgZBPs5JfVJZqFf9OrgGw8oruRvWQpBH/HMA0G
+# CSqGSIb3DQEBAQUABIICABKZy/sqfyrS6+kI+YsHsSf5gnbzyHSF2Y1G7U9Amimn
+# YvR4GJHFajgu+73RrcZ9UszCeOoBt9AqZBXbfHItapPhP9u8jyaJDd7t6Y1JGjlB
+# yu6GPHoiqSMJtAiP2zmyd91dg2GF6DZifdSw18QMB7rhHJgX7l0wKhaOlzMUvSgh
+# P6IoKUM+yW/JAOnZ2CJVSRpzPwt9UZQdr6VBkiZyCmwNvnJhbU+2vAbv0aJpecd0
+# EZCY3wd+mMkN3bjgMYkq/KqvjzBmvypFJsygkhN6Nc4KGJhHsrhCOnSjuPQWG7K+
+# X2Al+TlmPlHwYF9+7E1IN3HJgv6bSlR4pynT6SKEuUOcvGGs3iwQiYnnPO8rTuiD
+# azTXjlHbeeP3Qg67E38LJrRikI6gTuSSLlF3aiyDWxFs2Q8naWE5Tvckjpi4HKWk
+# 7NXzFkCxvvk7jLz9n8YRH0LOXkGDts13Hp4YyM8HccqkWsI5AC/Y0CMKCMBuXUtH
+# XCkb8+g+NLFkH+BT4bXfGLIy1DgJ4ZJOdSEZPPXU7z9pBsTG49fo1FPiRA1yxuL4
+# OwyiSMAdg9z9zo7CnZ7QWZ91FqyZE79fseeA4la7c74181Iae8tc0+KhlrAJ8jKK
+# j3X+XzvrMMFz57iGZysHKs70we7/VHXhW3dmzeybvoJ9hD7JReXV65YwoXUCFqZK
 # SIG # End signature block
