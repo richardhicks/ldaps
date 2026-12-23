@@ -10,15 +10,18 @@
 
     The following actions are performed:
 
-    - Searches the local machine personal certificate store for certificates issued from the specified template OID. Only certificates that are time valid, have an associated private key, include the Server Authentication enhanced key usage, contain the LDAPS service name in the subject alternative name, and chain to a trusted root are considered. If more than one certificate qualifies, the one with the latest expiration date is selected.
+    - If a template name is specified, looks up the template in Active Directory and resolves it to its object identifier (OID). The lookup is performed on each run.
+    - Searches the local machine personal certificate store for certificates issued from the specified template. Only certificates that are time valid, have an associated private key, include the Server Authentication enhanced key usage, contain the LDAPS service name in the subject alternative name, and pass chain validation, including an online revocation check, are considered. The private key is tested by performing a signing operation. If more than one certificate qualifies, the most recently issued one is selected.
     - Reads the certificates currently bound to the NTDS service store. If the selected certificate is already bound, the import step is skipped.
-    - Imports the selected certificate into the NTDS service store and reads the store back to confirm the certificate was added. If verification fails, the script terminates and no existing certificates are removed.
-    - Removes any other certificates from the NTDS service store. The newly bound certificate is never removed.
-    - Signals AD DS to reload its server certificate using the renewServerCertificate rootDSE operation, then performs a TLS handshake to port 636 and warns if the certificate being served does not match the newly bound certificate.
+    - Imports the selected certificate into the NTDS service store and reads the store back to confirm the certificate was added. If verification fails, or the import is declined when using -Confirm, no existing certificates are removed.
+    - Removes any other certificates from the NTDS service store unless -KeepExisting is specified.
+    - Signals AD DS to reload its server certificate using the renewServerCertificate rootDSE operation, then performs a TLS handshake to port 636 and warns if the certificate being served does not match the newly bound certificate. The check is repeated for a short time to allow AD DS to load the new certificate.
 
     If no qualifying certificate is found in the local machine personal store, the script terminates before making any changes. All changes to the NTDS service store support -WhatIf and -Confirm.
 
-    A transcript of each run is written to %ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log. Verbose output is always enabled so the transcript records each certificate evaluated, the contents of the NTDS service store before any change, each decision made, and a completion summary. The log file is overwritten on each run, and the transcript is stopped whether the script completes normally or terminates with an error. If an error occurs, the error is recorded in the transcript and the script exits with code 1.
+    A transcript of each run is written to %ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log. Verbose output is enabled by default so the transcript records each certificate evaluated, the contents of the NTDS service store before any change, each decision made, and a completion summary. The log file is overwritten on each run, and the transcript is stopped whether the script completes normally or terminates with an error. If an error occurs, the error is recorded in the transcript and the script exits with code 1. The transcript is also written when using -WhatIf.
+
+    To prevent the log from being tampered with, permissions on %ProgramData%\RMHCI and %ProgramData%\RMHCI\PowerShell are set on each run to allow access by SYSTEM and Administrators only. Other scripts that write to these folders must run elevated.
 
     Key outcomes are also written to the Application event log using the event source 'Update-DcLdapsCertificate', which is registered automatically on first run. The following event IDs are used:
 
@@ -30,45 +33,60 @@
     2001 (Warning) - Unable to signal AD DS to reload its server certificate.
     2002 (Warning) - LDAPS is serving a certificate other than the newly bound certificate.
     2003 (Warning) - Unable to complete a TLS handshake to verify the LDAPS certificate.
-    3000 (Error) - The script terminated with an error. No changes are made after this point.
+    2004 (Warning) - Unable to remove a previous certificate from the NTDS service store.
+    3000 (Error) - The script terminated with an error. No changes are made after this point. If no certificate qualified, the event lists each certificate issued from the template and the reason it was rejected.
 
-    This script requires Administrator privileges, Windows PowerShell 5.1, and the ServiceCertStore PowerShell module (https://www.powershellgallery.com/packages/ServiceCertStore/). Run it on each domain controller in the load balanced pool.
+    This script requires Administrator privileges and Windows PowerShell 5.1. No additional modules are required. Run it on each domain controller in the load balanced pool.
+
+.PARAMETER TemplateName
+    The name or display name of the certificate template used to issue the LDAPS certificate. The name is resolved to the template OID using Active Directory. The script terminates without making changes if the template is not found, if more than one template matches, or if the template is a version 1 template. Use either TemplateName or TemplateOid, not both.
 
 .PARAMETER TemplateOid
     The object identifier (OID) of the certificate template used to issue the LDAPS certificate. The template OID can be found in the Certificate Templates console (certtmpl.msc) on the Extensions tab of the template under Certificate Template Information, or by running Get-CertificateTemplate from the ADCSTools module.
 
 .PARAMETER LdapsServiceName
-    The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. Only certificates that include this name in the subject alternative name are considered for binding. The domain controller's own fully qualified domain name is not required to be present on the certificate.
+    The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. Only certificates that include this name in the subject alternative name are considered for binding. The domain controller's own fully qualified domain name is not required to be present on the certificate. Specify internationalized names in Punycode format.
+
+.PARAMETER KeepExisting
+    Keeps other certificates in the NTDS service store. By default, all certificates other than the selected certificate are removed. When more than one certificate is present, AD DS may serve a certificate other than the selected one, in which case the script reports a warning.
 
 .INPUTS
     None.
 
 .OUTPUTS
-    None. Progress is reported using Write-Verbose, which is always enabled so the transcript is complete. Warnings are issued if a certificate cannot be removed or if LDAPS is not yet serving the new certificate. A transcript of each run is written to %ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log, and key outcomes are written to the Application event log.
+    None. Progress is reported using Write-Verbose, which is enabled by default so the transcript is complete. Specify -Verbose:$false to suppress it. Warnings are issued if a certificate cannot be removed or if LDAPS is not yet serving the new certificate. A transcript of each run is written to %ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log, and key outcomes are written to the Application event log.
+
+    The script sets the following exit codes:
+
+    0 - Completed successfully, or no changes were made because -WhatIf was used or the import was declined.
+    1 - Terminated with an error.
+    2 - Completed with a problem. A previous certificate could not be removed, or LDAPS could not be verified to be serving the new certificate.
 
 .EXAMPLE
-    .\Update-DcLdapsCertificate.ps1 -TemplateOid '1.3.6.1.4.1.311.21.8.8722825.6961687.14830235.11733548.12561660.205.9081263.14230042' -LdapsServiceName 'ldaps.lab.richardhicks.net'
+    .\Update-DcLdapsCertificate.ps1 -TemplateName 'LDAPS' -LdapsServiceName 'ldaps.lab.richardhicks.net'
 
     Finds the newest valid certificate issued from the specified template that includes ldaps.lab.richardhicks.net in the subject alternative name, binds it to the NTDS service store, removes any other certificates from the NTDS store, and signals AD DS to reload its LDAPS certificate.
 
 .EXAMPLE
-    .\Update-DcLdapsCertificate.ps1 -TemplateOid '1.3.6.1.4.1.311.21.8.8722825.6961687.14830235.11733548.12561660.205.9081263.14230042' -LdapsServiceName 'ldaps.lab.richardhicks.net' -WhatIf
+    .\Update-DcLdapsCertificate.ps1 -TemplateName 'LDAPS' -LdapsServiceName 'ldaps.lab.richardhicks.net' -WhatIf
 
-    Shows which certificate would be imported into the NTDS service store and which certificates would be removed, without making any changes.
+    Shows which certificate would be imported into the NTDS service store and which certificates would be removed, without making any changes to the store.
+
+.EXAMPLE
+    .\Update-DcLdapsCertificate.ps1 -TemplateOid '1.3.6.1.4.1.311.21.8.8722825.6961687.14830235.11733548.12561660.205.9081263.14230042' -LdapsServiceName 'ldaps.lab.richardhicks.net'
+
+    Identifies the certificate template by its OID instead of its name, so no Active Directory lookup is required.
 
 .LINK
     https://github.com/richardhicks/ldaps/blob/master/Update-DcLdapsCertificate.ps1
 
 .LINK
-    https://www.powershellgallery.com/packages/ServiceCertStore/
-
-.LINK
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        1.0.1
+    Version:        2.0
     Creation Date:  September 21, 2026
-    Last Updated:   November 25, 2026
+    Last Updated:   December 22, 2026
     Author:         Richard Hicks
     Organization:   Richard M. Hicks Consulting, Inc.
     Contact:        rich@richardhicks.com
@@ -77,28 +95,38 @@
 #>
 
 #Requires -Version 5.1
-#Requires -Module ServiceCertStore
+#Requires -PSEdition Desktop
 #Requires -RunAsAdministrator
 
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'TemplateName')]
 [OutputType([void])]
 
 Param (
 
-    [Parameter(Mandatory, HelpMessage = 'Enter the OID of the certificate template used to issue the LDAPS certificate.')]
+    [Parameter(Mandatory, ParameterSetName = 'TemplateName', HelpMessage = 'Enter the name or display name of the certificate template used to issue the LDAPS certificate.')]
+    [ValidateNotNullOrEmpty()]
+    [string]$TemplateName,
+
+    [Parameter(Mandatory, ParameterSetName = 'TemplateOid', HelpMessage = 'Enter the OID of the certificate template used to issue the LDAPS certificate.')]
     [ValidatePattern('^\d+(\.\d+)+$')]
     [string]$TemplateOid,
 
     [Parameter(Mandatory, HelpMessage = 'Enter the fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net.')]
     [ValidatePattern('^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$')]
-    [string]$LdapsServiceName
+    [string]$LdapsServiceName,
+
+    [switch]$KeepExisting
 
 )
 
 $ErrorActionPreference = 'Stop'
 
-# Verbose output is always enabled so the transcript records every step of the run, not only warnings and errors
-$VerbosePreference = 'Continue'
+# Verbose output is enabled by default so the transcript records every step of the run, not only warnings and errors. An explicit -Verbose or -Verbose:$false is respected.
+If (-not $PSBoundParameters.ContainsKey('Verbose')) {
+
+    $VerbosePreference = 'Continue'
+
+}
 
 # Event source used for Application event log entries
 $EventSource = 'Update-DcLdapsCertificate'
@@ -137,6 +165,13 @@ Function Write-ScriptEvent {
 
     }
 
+    # An event log message cannot exceed 31,839 characters. The complete message is always recorded in the transcript.
+    If ($Message.Length -gt 31000) {
+
+        $Message = $Message.Substring(0, 31000) + '... (truncated)'
+
+    }
+
     Try {
 
         Write-EventLog -LogName Application -Source $EventSource -EventId $EventId -EntryType $EntryType -Message $Message -ErrorAction Stop
@@ -151,26 +186,548 @@ Function Write-ScriptEvent {
 
 }
 
-# Create the log directory if it does not exist
-$LogPath = "$env:ProgramData\RMHCI\PowerShell"
+# Compiles the helper used to open a service certificate store. The .NET X509Store class can only open user and computer stores by name, so the store is opened with the Windows CryptoAPI and the handle is passed to X509Store.
+Function Initialize-ServiceCertificateStore {
 
-If (-not (Test-Path -Path $LogPath)) {
+    [CmdletBinding()]
 
-    [void](New-Item -Path $LogPath -ItemType Directory -Force)
+    Param ()
+
+    # A type can only be added once per session
+    If ('Rmhci.ServiceCertificateStore' -as [type]) {
+
+        Return
+
+    }
+
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
+
+namespace Rmhci
+{
+    public static class ServiceCertificateStore
+    {
+        // Opens only the registry store that belongs to the service. CERT_STORE_PROV_SYSTEM_W (10) could also include certificates from other stores.
+        private const int CERT_STORE_PROV_SYSTEM_REGISTRY_W = 13;
+        private const uint CERT_SYSTEM_STORE_SERVICES = 0x00050000;
+        private const uint CERT_STORE_OPEN_EXISTING_FLAG = 0x00004000;
+        private const uint CERT_STORE_READONLY_FLAG = 0x00008000;
+        private const int ERROR_FILE_NOT_FOUND = 2;
+
+        [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CertOpenStore(IntPtr storeProvider, uint encodingType, IntPtr cryptProvider, uint flags, string storeName);
+
+        [DllImport("crypt32.dll", SetLastError = true)]
+        private static extern bool CertCloseStore(IntPtr store, uint flags);
+
+        // Returns null if the store is opened as read-only and does not exist
+        public static X509Store Open(string serviceName, bool readOnly)
+        {
+            uint flags = CERT_SYSTEM_STORE_SERVICES;
+
+            if (readOnly)
+            {
+                flags |= CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
+            }
+
+            IntPtr handle = CertOpenStore(new IntPtr(CERT_STORE_PROV_SYSTEM_REGISTRY_W), 0, IntPtr.Zero, flags, serviceName + "\\My");
+
+            if (handle == IntPtr.Zero)
+            {
+                int error = Marshal.GetLastWin32Error();
+
+                if (readOnly && error == ERROR_FILE_NOT_FOUND)
+                {
+                    return null;
+                }
+
+                throw new Win32Exception(error);
+            }
+
+            try
+            {
+                // X509Store duplicates the handle, so the original must be closed
+                return new X509Store(handle);
+            }
+            finally
+            {
+                CertCloseStore(handle, 0);
+            }
+        }
+    }
+}
+"@
 
 }
 
-# Start the transcript. Start-Transcript overwrites an existing file at the same path, so the log reflects only the most recent run.
-Start-Transcript -Path "$LogPath\Update-DcLdapsCertificate.log"
+# Returns the thumbprint, subject, and expiration date of each certificate in a service's personal certificate store
+Function Get-ServiceStoreCertificate {
+
+    [CmdletBinding()]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [string]$ServiceName
+
+    )
+
+    $Store = [Rmhci.ServiceCertificateStore]::Open($ServiceName, $true)
+
+    # The store does not exist until a certificate has been added to it
+    If ($null -eq $Store) {
+
+        Return
+
+    }
+
+    Try {
+
+        ForEach ($StoreCertificate in $Store.Certificates) {
+
+            [PSCustomObject]@{
+
+                Thumbprint = $StoreCertificate.Thumbprint
+                Subject    = $StoreCertificate.Subject
+                NotAfter   = $StoreCertificate.NotAfter
+
+            }
+
+            $StoreCertificate.Dispose()
+
+        }
+
+    }
+
+    Finally {
+
+        $Store.Dispose()
+
+    }
+
+}
+
+# Adds a certificate to a service's personal certificate store. The certificate's reference to its private key is copied with it. The key itself is not copied.
+Function Add-ServiceStoreCertificate {
+
+    [CmdletBinding()]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [string]$ServiceName,
+
+        [Parameter(Mandatory)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+
+    )
+
+    $Store = [Rmhci.ServiceCertificateStore]::Open($ServiceName, $false)
+
+    Try {
+
+        $Store.Add($Certificate)
+
+    }
+
+    Finally {
+
+        $Store.Dispose()
+
+    }
+
+}
+
+# Removes a certificate from a service's personal certificate store. The private key is not deleted. Returns false if the certificate was not found.
+Function Remove-ServiceStoreCertificate {
+
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([bool])]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [string]$ServiceName,
+
+        [Parameter(Mandatory)]
+        [string]$Thumbprint
+
+    )
+
+    $Removed = $false
+
+    If ($PSCmdlet.ShouldProcess("$ServiceName service certificate store", "Remove certificate $Thumbprint")) {
+
+        $Store = [Rmhci.ServiceCertificateStore]::Open($ServiceName, $false)
+
+        Try {
+
+            ForEach ($StoreCertificate in $Store.Certificates) {
+
+                If ($StoreCertificate.Thumbprint -eq $Thumbprint) {
+
+                    $Store.Remove($StoreCertificate)
+                    $Removed = $true
+
+                }
+
+                $StoreCertificate.Dispose()
+
+            }
+
+        }
+
+        Finally {
+
+            $Store.Dispose()
+
+        }
+
+    }
+
+    Return $Removed
+
+}
+
+# Resolves a certificate template name or display name to its OID using this domain controller's copy of Active Directory
+Function Resolve-TemplateOid {
+
+    [CmdletBinding()]
+    [OutputType([string])]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [string]$Name
+
+    )
+
+    $RootDse = $null
+    $SearchRoot = $null
+    $Searcher = $null
+    $Results = $null
+
+    Try {
+
+        $RootDse = New-Object -TypeName System.DirectoryServices.DirectoryEntry -ArgumentList 'LDAP://localhost/RootDSE'
+
+        Try {
+
+            $ConfigurationNamingContext = [string]$RootDse.psbase.Properties['configurationNamingContext'][0]
+
+        }
+
+        Catch {
+
+            Throw "Unable to look up certificate template '$Name' because Active Directory is not available on this domain controller. No changes were made. Error: $($_.Exception.Message)"
+
+        }
+
+        $SearchRoot = New-Object -TypeName System.DirectoryServices.DirectoryEntry -ArgumentList "LDAP://localhost/CN=Certificate Templates,CN=Public Key Services,CN=Services,$ConfigurationNamingContext"
+
+        # Escape characters that have special meaning in an LDAP filter. The backslash must be escaped first.
+        $EscapedName = $Name.Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29').Replace("$([char]0)", '\00')
+
+        $Searcher = New-Object -TypeName System.DirectoryServices.DirectorySearcher -ArgumentList $SearchRoot
+        $Searcher.Filter = "(&(objectClass=pKICertificateTemplate)(|(cn=$EscapedName)(displayName=$EscapedName)))"
+        $Searcher.PropertiesToLoad.AddRange([string[]]('cn', 'displayName', 'msPKI-Cert-Template-OID', 'msPKI-Template-Schema-Version'))
+        $Results = $Searcher.FindAll()
+        $Templates = @($Results)
+
+        # A display name can be the same as the name of another template. The name is unique, so it takes precedence.
+        If ($Templates.Count -gt 1) {
+
+            $NameMatches = @($Templates | Where-Object { $_.Properties['cn'][0] -eq $Name })
+
+            If ($NameMatches.Count -eq 1) {
+
+                $Templates = $NameMatches
+
+            }
+
+        }
+
+        If ($Templates.Count -eq 0) {
+
+            Throw "Certificate template '$Name' was not found in Active Directory. No changes were made."
+
+        }
+
+        If ($Templates.Count -gt 1) {
+
+            Throw "More than one certificate template has the display name '$Name': $(@($Templates | ForEach-Object { $_.Properties['cn'][0] }) -join ', '). Specify the template name instead. No changes were made."
+
+        }
+
+        # Certificates issued from version 1 templates do not contain the template OID, so they cannot be matched
+        $SchemaVersion = $Templates[0].Properties['msPKI-Template-Schema-Version']
+
+        If ($SchemaVersion.Count -eq 0 -or $SchemaVersion[0] -lt 2) {
+
+            Throw "Certificate template '$Name' is a version 1 template, which is not supported. Use a duplicate of the template. No changes were made."
+
+        }
+
+        $Oid = $Templates[0].Properties['msPKI-Cert-Template-OID']
+
+        If ($Oid.Count -eq 0) {
+
+            Throw "Certificate template '$Name' does not have an OID. No changes were made."
+
+        }
+
+        Return [string]$Oid[0]
+
+    }
+
+    Finally {
+
+        # PowerShell connects to the server when a method is called on a DirectoryEntry object. Using psbase avoids this, so cleanup cannot fail and hide the original error.
+        If ($Results) { $Results.Dispose() }
+        If ($Searcher) { $Searcher.Dispose() }
+        If ($SearchRoot) { $SearchRoot.psbase.Dispose() }
+        If ($RootDse) { $RootDse.psbase.Dispose() }
+
+    }
+
+}
+
+# Tests whether the private key can be used by performing a signing operation. HasPrivateKey only reports that the certificate references a key, and it remains true if the key itself has been deleted. The test runs in the context of the account running the script, not the AD DS service.
+Function Test-PrivateKey {
+
+    [CmdletBinding()]
+    [OutputType([bool])]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+
+    )
+
+    $Data = [byte[]](1, 2, 3, 4)
+    $Hash = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+    $Key = $null
+
+    Try {
+
+        $Key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+
+        If ($Key) {
+
+            $Padding = [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+            Return ($null -ne $Key.SignData($Data, $Hash, $Padding))
+
+        }
+
+        $Key = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($Certificate)
+        Return ($null -ne $Key -and $null -ne $Key.SignData($Data, $Hash))
+
+    }
+
+    Catch {
+
+        Write-Verbose "Private key test failed for certificate $($Certificate.Thumbprint). $($_.Exception.Message)"
+        Return $false
+
+    }
+
+    Finally {
+
+        If ($Key) { $Key.Dispose() }
+
+    }
+
+}
+
+# Signals AD DS to reload its server certificate
+Function Request-LdapsCertificateReload {
+
+    [CmdletBinding()]
+
+    Param ()
+
+    $RootDse = [adsi]'LDAP://localhost/RootDSE'
+    $RootDse.Put('renewServerCertificate', 1)
+    $RootDse.SetInfo()
+    Write-Verbose 'AD DS server certificate reload requested.'
+
+}
+
+# Performs a TLS handshake to port 636 and returns the certificate the server presents
+Function Get-LdapsCertificate {
+
+    [CmdletBinding()]
+    [OutputType([System.Security.Cryptography.X509Certificates.X509Certificate2])]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [string]$ComputerName,
+
+        [Parameter(Mandatory)]
+        [string]$TargetHost
+
+    )
+
+    $TcpClient = $null
+    $TlsStream = $null
+
+    Try {
+
+        $TcpClient = New-Object -TypeName System.Net.Sockets.TcpClient -ArgumentList $ComputerName, 636
+
+        # Without these limits, a server that accepts the connection but never responds would hang the script
+        $TcpClient.ReceiveTimeout = 10000
+        $TcpClient.SendTimeout = 10000
+
+        # Certificate validation is intentionally bypassed because the purpose is only to read which certificate the server presents
+        $TlsStream = New-Object -TypeName System.Net.Security.SslStream -ArgumentList $TcpClient.GetStream(), $false, ({ $true } -as [System.Net.Security.RemoteCertificateValidationCallback])
+        $TlsStream.AuthenticateAsClient($TargetHost)
+        New-Object -TypeName System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $TlsStream.RemoteCertificate
+
+    }
+
+    Finally {
+
+        If ($TlsStream) { $TlsStream.Dispose() }
+        If ($TcpClient) { $TcpClient.Dispose() }
+
+    }
+
+}
+
+# Repeats the TLS handshake until the server presents one of the expected certificates or the attempts are exhausted, because AD DS may not load a new certificate immediately. Returns the certificate presented on the last attempt, or throws if the last attempt failed.
+Function Wait-LdapsCertificate {
+
+    [CmdletBinding()]
+    [OutputType([System.Security.Cryptography.X509Certificates.X509Certificate2])]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [string]$ComputerName,
+
+        [Parameter(Mandatory)]
+        [string]$TargetHost,
+
+        [Parameter(Mandatory)]
+        [string[]]$Thumbprint,
+
+        [int]$MaximumAttempts = 6,
+
+        [int]$DelaySeconds = 5
+
+    )
+
+    For ($Attempt = 1; $Attempt -le $MaximumAttempts; $Attempt++) {
+
+        Try {
+
+            Write-Verbose "Connecting to $ComputerName on port 636 to verify the certificate LDAPS is serving (attempt $Attempt of $MaximumAttempts)."
+            $ServedCertificate = Get-LdapsCertificate -ComputerName $ComputerName -TargetHost $TargetHost
+
+            If ($Thumbprint -contains $ServedCertificate.Thumbprint -or $Attempt -eq $MaximumAttempts) {
+
+                Return $ServedCertificate
+
+            }
+
+        }
+
+        Catch {
+
+            If ($Attempt -eq $MaximumAttempts) { Throw }
+            Write-Verbose "TLS handshake failed. $($_.Exception.Message)"
+
+        }
+
+        Start-Sleep -Seconds $DelaySeconds
+
+    }
+
+}
+
+# Exit code returned by the script. 0 is success, 1 is a terminating error, and 2 is completed with a problem.
+$ExitCode = 0
+
+# Transcript location
+$LogRoot = Join-Path -Path $env:ProgramData -ChildPath 'RMHCI'
+$LogPath = Join-Path -Path $LogRoot -ChildPath 'PowerShell'
+$LogFile = Join-Path -Path $LogPath -ChildPath 'Update-DcLdapsCertificate.log'
+$TranscriptStarted = $false
 
 # The Finally block guarantees the transcript is stopped whether the script completes normally or terminates with an error
 Try {
 
-    # Register the event log source on first run. Skipped during a -WhatIf run because no changes are made.
+    # Register the event log source on first run, before anything else, so any later failure can be recorded. Skipped during a -WhatIf run because no changes are made.
+    $SourceRegistered = $false
+
     If (-not $WhatIfPreference -and -not [System.Diagnostics.EventLog]::SourceExists($EventSource)) {
 
-        New-EventLog -LogName Application -Source $EventSource
+        New-EventLog -LogName Application -Source $EventSource -Confirm:$false
+        $SourceRegistered = $true
+
+    }
+
+    # Create the log folders and restrict them to SYSTEM and Administrators. Folders under ProgramData otherwise inherit permissions that allow any user to create files, which could be used to redirect the log to another file. Logging ignores -WhatIf and -Confirm so every run is recorded.
+    ForEach ($Folder in $LogRoot, $LogPath) {
+
+        $FolderItem = New-Item -Path $Folder -ItemType Directory -Force -WhatIf:$false -Confirm:$false
+
+        If ($FolderItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+
+            Throw "Log folder '$Folder' is a reparse point. Remove it and run the script again. No changes were made."
+
+        }
+
+        $FolderAcl = New-Object -TypeName System.Security.AccessControl.DirectorySecurity
+        $FolderAcl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [System.Security.AccessControl.AccessControlSections]'Access, Owner')
+        $FolderItem.SetAccessControl($FolderAcl)
+
+    }
+
+    # Delete any existing log rather than overwriting it. If the file is a link, this removes the link and not its target.
+    If (Test-Path -LiteralPath $LogFile) {
+
+        Remove-Item -LiteralPath $LogFile -Force -WhatIf:$false -Confirm:$false
+
+    }
+
+    [void](Start-Transcript -Path $LogFile -WhatIf:$false -Confirm:$false)
+    $TranscriptStarted = $true
+
+    If ($SourceRegistered) {
+
         Write-Verbose "Registered event log source '$EventSource' in the Application log."
+
+    }
+
+    # The NTDS service store is only meaningful on a domain controller (ProductType 2)
+    If ((Get-CimInstance -ClassName Win32_OperatingSystem).ProductType -ne 2) {
+
+        Throw 'This script must be run on a domain controller. No changes were made.'
+
+    }
+
+    # Prepare access to the service certificate store before any changes are made
+    Initialize-ServiceCertificateStore
+
+    # Resolve the template name to its OID, which is what issued certificates contain
+    If ($PSCmdlet.ParameterSetName -eq 'TemplateName') {
+
+        $TemplateOid = Resolve-TemplateOid -Name $TemplateName
+        $TemplateLabel = "'$TemplateName' ($TemplateOid)"
+        Write-Verbose "Resolved certificate template '$TemplateName' to OID '$TemplateOid'."
+
+    }
+
+    Else {
+
+        $TemplateLabel = "'$TemplateOid'"
 
     }
 
@@ -183,8 +740,11 @@ Try {
     # OID of the Server Authentication enhanced key usage (szOID_PKIX_KP_SERVER_AUTH)
     $ServerAuthEkuOid = '1.3.6.1.5.5.7.3.1'
 
-    # The certificate template information extension is displayed as 'Template=<name>(<OID>), Major Version Number=<n>, Minor Version Number=<n>'. Anchoring on the parentheses prevents a partial match against a longer OID that begins with the same value.
-    $TemplatePattern = '\({0}\)' -f [regex]::Escape($TemplateOid)
+    # OID of the subject alternative name extension (szOID_SUBJECT_ALT_NAME2)
+    $SanExtensionOid = '2.5.29.17'
+
+    # The certificate template information extension is displayed as 'Template=<name>(<OID>), Major Version Number=<n>, Minor Version Number=<n>', or as 'Template=<OID>, ...' if Windows cannot resolve the template name. Requiring that the OID is not adjacent to another digit or period prevents a partial match against a longer OID.
+    $TemplatePattern = '(?<![\d.]){0}(?![\d.])' -f [regex]::Escape($TemplateOid)
 
     # Determine the fully qualified domain name of this domain controller for logging and for the TLS handshake used to verify the bound certificate. The certificate itself is matched against the LDAPS service name rather than this name because clients connect through the load balancer using the service name.
     $ComputerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
@@ -192,7 +752,7 @@ Try {
     $Now = Get-Date
 
     Write-Verbose "Update-DcLdapsCertificate starting on $DcFqdn for LDAPS service name '$LdapsServiceName'."
-    Write-Verbose "Searching Cert:\LocalMachine\My for certificates issued from template '$TemplateOid' valid for '$LdapsServiceName'."
+    Write-Verbose "Searching Cert:\LocalMachine\My for certificates issued from template $TemplateLabel valid for '$LdapsServiceName'."
 
     # Find all certificates issued from the specified template
     $TemplateCertificates = @(Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object {
@@ -202,21 +762,45 @@ Try {
 
     })
 
-    Write-Verbose "Found $($TemplateCertificates.Count) certificate(s) issued from template '$TemplateOid'."
+    Write-Verbose "Found $($TemplateCertificates.Count) certificate(s) issued from template $TemplateLabel."
 
-    # Evaluate each certificate against the LDAPS requirements and record why any certificate is rejected so the log explains the outcome
+    # Evaluate each certificate against the LDAPS requirements and record why any certificate is rejected so the log explains the outcome. The reasons are also collected so they can be included in the event log if no certificate qualifies.
+    $Rejections = @()
     $Candidates = @(ForEach ($Certificate in $TemplateCertificates) {
 
         $Reasons = @()
 
         If (-not $Certificate.HasPrivateKey) { $Reasons += 'no private key' }
+        ElseIf (-not (Test-PrivateKey -Certificate $Certificate)) { $Reasons += 'private key is missing or unusable' }
         If ($Certificate.NotBefore -gt $Now) { $Reasons += "not valid until $($Certificate.NotBefore)" }
         If ($Certificate.NotAfter -le $Now) { $Reasons += "expired $($Certificate.NotAfter)" }
         If ($Certificate.EnhancedKeyUsageList.ObjectId -notcontains $ServerAuthEkuOid) { $Reasons += 'missing Server Authentication EKU' }
-        If ($Certificate.DnsNameList.Unicode -notcontains $LdapsServiceName) { $Reasons += "subject alternative name does not include '$LdapsServiceName'" }
 
-        # Chain validation is only meaningful for a time valid certificate. Verify() also fails for an expired certificate, which would duplicate the reason above.
-        If ($Certificate.NotBefore -le $Now -and $Certificate.NotAfter -gt $Now -and -not $Certificate.Verify()) { $Reasons += 'does not chain to a trusted root or is revoked' }
+        # DnsNameList falls back to the subject common name when there is no subject alternative name, so the extension must also be present
+        If (-not $Certificate.Extensions[$SanExtensionOid] -or $Certificate.DnsNameList.Punycode -notcontains $LdapsServiceName) { $Reasons += "subject alternative name does not include '$LdapsServiceName'" }
+
+        # Chain validation is only meaningful for a time valid certificate. It also fails for an expired certificate, which would duplicate the reason above. The chain status is recorded so an unreachable CRL can be distinguished from an untrusted or revoked certificate.
+        If ($Certificate.NotBefore -le $Now -and $Certificate.NotAfter -gt $Now) {
+
+            $Chain = New-Object -TypeName System.Security.Cryptography.X509Certificates.X509Chain
+
+            Try {
+
+                If (-not $Chain.Build($Certificate)) {
+
+                    $Reasons += "chain validation failed ($($Chain.ChainStatus.Status -join ', '))"
+
+                }
+
+            }
+
+            Finally {
+
+                $Chain.Dispose()
+
+            }
+
+        }
 
         If ($Reasons.Count -eq 0) {
 
@@ -227,7 +811,9 @@ Try {
 
         Else {
 
-            Write-Verbose "Certificate $($Certificate.Thumbprint) ($($Certificate.Subject), expires $($Certificate.NotAfter)) rejected: $($Reasons -join '; ')."
+            $Rejection = "Certificate $($Certificate.Thumbprint) ($($Certificate.Subject), expires $($Certificate.NotAfter)) rejected: $($Reasons -join '; ')."
+            Write-Verbose $Rejection
+            $Rejections += $Rejection
 
         }
 
@@ -235,22 +821,28 @@ Try {
 
     If ($Candidates.Count -eq 0) {
 
-        Throw "No valid certificate issued from template '$TemplateOid' was found in Cert:\LocalMachine\My. The certificate must be time valid, have a private key, include the Server Authentication EKU, contain '$LdapsServiceName' in the subject alternative name, and chain to a trusted root. No changes were made."
+        If ($Rejections.Count -eq 0) {
+
+            $Rejections += 'No certificates issued from this template were found.'
+
+        }
+
+        Throw "No valid certificate issued from template $TemplateLabel was found in Cert:\LocalMachine\My. The certificate must be time valid, have a usable private key, include the Server Authentication EKU, contain '$LdapsServiceName' in the subject alternative name, and pass chain and revocation validation. No changes were made.`r`n`r`n$($Rejections -join "`r`n")`r`n"
 
     }
 
-    # If more than one certificate qualifies, use the one with the latest expiration date
-    $NewCertificate = $Candidates | Sort-Object -Property NotAfter -Descending | Select-Object -First 1
+    # If more than one certificate qualifies, use the most recently issued one. Expiration date is only a tiebreaker because a replacement certificate can have a shorter lifetime than the one it replaces.
+    $NewCertificate = $Candidates | Sort-Object -Property NotBefore, NotAfter -Descending | Select-Object -First 1
 
-    # Capture certificate details before import. Import-ServiceCertificate disposes the certificate object it receives, so it cannot be referenced afterward.
+    # Certificate details used throughout the rest of the script
     $NewThumbprint = $NewCertificate.Thumbprint
     $NewSubject = $NewCertificate.Subject
     $NewNotAfter = $NewCertificate.NotAfter
 
     Write-Verbose "Selected certificate $NewThumbprint ($NewSubject) expiring $NewNotAfter."
 
-    # Read the certificates currently bound to the service store. -ErrorAction Stop is passed explicitly because the script's $ErrorActionPreference does not apply inside module scope.
-    $ExistingCertificates = @(Get-ServiceCertificates -ServiceName $ServiceName -ErrorAction Stop)
+    # Read the certificates currently bound to the service store.
+    $ExistingCertificates = @(Get-ServiceStoreCertificate -ServiceName $ServiceName)
     $ExistingThumbprints = @($ExistingCertificates | Select-Object -ExpandProperty Thumbprint)
 
     If ($ExistingCertificates.Count -eq 0) {
@@ -273,10 +865,13 @@ Try {
 
     # Track what changed so the completion summary can report it
     $Imported = $false
-    $RemovedCount = 0
+    $RemovedThumbprints = @()
+
+    # Existing certificates are only removed when the new certificate is known to be bound
+    $IsBound = $ExistingThumbprints -contains $NewThumbprint
 
     # Import the new certificate unless it is already bound
-    If ($ExistingThumbprints -contains $NewThumbprint) {
+    If ($IsBound) {
 
         Write-ScriptEvent -EventId 1001 -EntryType Information -Message "Certificate $NewThumbprint ($NewSubject, expires $NewNotAfter) is already bound to the $ServiceName service store. No import required."
 
@@ -288,17 +883,11 @@ Try {
 
         If ($PSCmdlet.ShouldProcess("$ServiceName service certificate store", "Import certificate $NewThumbprint ($NewSubject)")) {
 
-            $ImportResult = Import-ServiceCertificate -ServiceName $ServiceName -Certificate $NewCertificate -ErrorAction Stop
-
-            If (-not $ImportResult) {
-
-                Throw "Import-ServiceCertificate did not report success for certificate $NewThumbprint. No existing certificates were removed."
-
-            }
+            Add-ServiceStoreCertificate -ServiceName $ServiceName -Certificate $NewCertificate
 
             # Read the store back to confirm the certificate was added before removing anything
             Write-Verbose "Reading the $ServiceName service store back to confirm certificate $NewThumbprint was added."
-            $BoundThumbprints = @(Get-ServiceCertificates -ServiceName $ServiceName -ErrorAction Stop | Select-Object -ExpandProperty Thumbprint)
+            $BoundThumbprints = @(Get-ServiceStoreCertificate -ServiceName $ServiceName | Select-Object -ExpandProperty Thumbprint)
 
             If ($BoundThumbprints -notcontains $NewThumbprint) {
 
@@ -308,23 +897,31 @@ Try {
 
             Write-ScriptEvent -EventId 1000 -EntryType Information -Message "Certificate $NewThumbprint ($NewSubject, expires $NewNotAfter) was imported into the $ServiceName service store and verified."
             $Imported = $true
+            $IsBound = $true
 
         }
 
     }
 
-    # Remove any other certificates from the service store. The newly bound certificate is never removed.
-    $OldThumbprints = @($ExistingThumbprints | Where-Object { $_ -ne $NewThumbprint })
+    # Remove any other certificates from the service store. Nothing is removed if the import was declined. A -WhatIf run continues so it can show what would be removed.
+    $OldThumbprints = @()
 
-    If ($OldThumbprints.Count -eq 0) {
+    If (-not $IsBound -and -not $WhatIfPreference) {
 
-        Write-Verbose "No other certificates are present in the $ServiceName service store. Nothing to remove."
+        Write-Warning "Certificate $NewThumbprint was not imported. No existing certificates were removed."
+
+    }
+
+    ElseIf ($KeepExisting) {
+
+        Write-Verbose "KeepExisting was specified. Other certificates in the $ServiceName service store will not be removed."
 
     }
 
     Else {
 
-        Write-Verbose "Removing $($OldThumbprints.Count) other certificate(s) from the $ServiceName service store: $($OldThumbprints -join ', ')."
+        $OldThumbprints = @($ExistingThumbprints | Where-Object { $_ -ne $NewThumbprint })
+        Write-Verbose "Found $($OldThumbprints.Count) other certificate(s) to remove from the $ServiceName service store."
 
     }
 
@@ -332,12 +929,25 @@ Try {
 
         If ($PSCmdlet.ShouldProcess("$ServiceName service certificate store", "Remove certificate $OldThumbprint")) {
 
-            $RemoveResult = Remove-ServiceCertificate -ServiceName $ServiceName -Thumbprint $OldThumbprint -ErrorAction Stop
+            # A failed removal must not prevent AD DS from being signaled to load the new certificate
+            Try {
+
+                $RemoveResult = Remove-ServiceStoreCertificate -ServiceName $ServiceName -Thumbprint $OldThumbprint -Confirm:$false
+
+            }
+
+            Catch {
+
+                Write-ScriptEvent -EventId 2004 -EntryType Warning -Message "Unable to remove previous certificate $OldThumbprint from the $ServiceName service store. Error: $($_.Exception.Message)"
+                $ExitCode = 2
+                Continue
+
+            }
 
             If ($RemoveResult) {
 
                 Write-ScriptEvent -EventId 1002 -EntryType Information -Message "Previous certificate $OldThumbprint was removed from the $ServiceName service store."
-                $RemovedCount++
+                $RemovedThumbprints += $OldThumbprint
 
             }
 
@@ -352,14 +962,11 @@ Try {
     }
 
     # Signal AD DS to reload its server certificate and confirm LDAPS is serving the new certificate
-    If ($PSCmdlet.ShouldProcess('Active Directory Domain Services', 'Reload server certificate (renewServerCertificate)')) {
+    If (($IsBound -or $WhatIfPreference) -and $PSCmdlet.ShouldProcess('Active Directory Domain Services', 'Reload server certificate (renewServerCertificate)')) {
 
         Try {
 
-            $RootDse = [adsi]'LDAP://localhost/RootDSE'
-            $RootDse.Put('renewServerCertificate', 1)
-            $RootDse.SetInfo()
-            Write-Verbose 'AD DS server certificate reload requested.'
+            Request-LdapsCertificateReload
 
         }
 
@@ -369,18 +976,10 @@ Try {
 
         }
 
-        $TcpClient = $null
-        $TlsStream = $null
-
         Try {
 
-            Write-Verbose "Connecting to $DcFqdn on port 636 to verify the certificate LDAPS is serving."
-
-            # The connection is made directly to this domain controller rather than to the load balanced service name so the certificate served by this server is the one verified. Certificate validation is intentionally bypassed because the purpose is only to read which certificate the server presents. The LDAPS service name is passed as the target host to mirror what a client connecting through the load balancer would send.
-            $TcpClient = New-Object -TypeName System.Net.Sockets.TcpClient -ArgumentList $DcFqdn, 636
-            $TlsStream = New-Object -TypeName System.Net.Security.SslStream -ArgumentList $TcpClient.GetStream(), $false, ({ $true } -as [System.Net.Security.RemoteCertificateValidationCallback])
-            $TlsStream.AuthenticateAsClient($LdapsServiceName)
-            $ServedCertificate = New-Object -TypeName System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $TlsStream.RemoteCertificate
+            # The connection is made directly to this domain controller rather than to the load balanced service name so the certificate served by this server is the one verified. The LDAPS service name is passed as the target host to mirror what a client connecting through the load balancer would send.
+            $ServedCertificate = Wait-LdapsCertificate -ComputerName $DcFqdn -TargetHost $LdapsServiceName -Thumbprint $NewThumbprint
 
             If ($ServedCertificate.Thumbprint -eq $NewThumbprint) {
 
@@ -391,6 +990,7 @@ Try {
             Else {
 
                 Write-ScriptEvent -EventId 2002 -EntryType Warning -Message "LDAPS on $DcFqdn is serving certificate $($ServedCertificate.Thumbprint) ($($ServedCertificate.Subject), expires $($ServedCertificate.NotAfter)) rather than $NewThumbprint. AD DS may need additional time to pick up the new certificate."
+                $ExitCode = 2
 
             }
 
@@ -399,13 +999,7 @@ Try {
         Catch {
 
             Write-ScriptEvent -EventId 2003 -EntryType Warning -Message "Unable to complete a TLS handshake to $DcFqdn on port 636 to verify the LDAPS certificate. Error: $($_.Exception.Message)"
-
-        }
-
-        Finally {
-
-            If ($TlsStream) { $TlsStream.Dispose() }
-            If ($TcpClient) { $TcpClient.Dispose() }
+            $ExitCode = 2
 
         }
 
@@ -418,15 +1012,21 @@ Try {
 
     }
 
+    ElseIf (-not $IsBound) {
+
+        Write-Verbose 'Update-DcLdapsCertificate completed. No changes were made because the import was declined.'
+
+    }
+
     ElseIf ($Imported) {
 
-        Write-Verbose "Update-DcLdapsCertificate completed. Certificate $NewThumbprint was imported into the $ServiceName service store and $RemovedCount previous certificate(s) were removed."
+        Write-Verbose "Update-DcLdapsCertificate completed. Certificate $NewThumbprint was imported into the $ServiceName service store and $($RemovedThumbprints.Count) previous certificate(s) were removed."
 
     }
 
     Else {
 
-        Write-Verbose "Update-DcLdapsCertificate completed. Certificate $NewThumbprint was already bound to the $ServiceName service store and $RemovedCount previous certificate(s) were removed."
+        Write-Verbose "Update-DcLdapsCertificate completed. Certificate $NewThumbprint was already bound to the $ServiceName service store and $($RemovedThumbprints.Count) previous certificate(s) were removed."
 
     }
 
@@ -437,7 +1037,7 @@ Catch {
     # Record the error in the transcript before exiting. A terminating error that propagates out of the script is rendered by the host only after the transcript has been stopped, so it would otherwise be missing from the log.
     $FailureMessage = "Update-DcLdapsCertificate failed at line $($_.InvocationInfo.ScriptLineNumber). $($_.Exception.Message)"
 
-    # Errors raised by the script's own Throw statements are RuntimeExceptions and the message is self-explanatory. For any other exception, such as one from the ServiceCertStore module or .NET, the exception type and script stack trace identify where it originated.
+    # Errors raised by the script's own Throw statements are RuntimeExceptions and the message is self-explanatory. For any other exception, such as one from .NET, the exception type and script stack trace identify where it originated.
     If ($_.Exception.GetType() -ne [System.Management.Automation.RuntimeException]) {
 
         $FailureMessage += " Exception type: $($_.Exception.GetType().FullName)."
@@ -451,31 +1051,38 @@ Catch {
     }
 
     Write-ScriptEvent -EventId 3000 -EntryType Error -Message $FailureMessage
-    Exit 1
+    $ExitCode = 1
 
 }
 
 Finally {
 
-    # Stop the transcript. Stop-Transcript throws if the host already stopped transcribing, and that must not mask an error raised by the script itself.
-    Try {
+    # Stop the transcript only if this script started it. Stop-Transcript throws if the host already stopped transcribing, and that must not mask an error raised by the script itself.
+    If ($TranscriptStarted) {
 
-        Stop-Transcript
+        Try {
 
-    }
+            [void](Stop-Transcript)
 
-    Catch {
+        }
 
-        Write-Verbose 'Transcript was not running.'
+        Catch {
+
+            Write-Verbose 'Transcript was not running.'
+
+        }
 
     }
 
 }
+
+Exit $ExitCode
+
 # SIG # Begin signature block
-# MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk7QYJKoZIhvcNAQcCoIIk3jCCJNoCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA0BjBLPhguV+py
-# U9ag53F2vrlY+1ub4kmr3Xun6TMWEaCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC6ZsONEhYM8O9g
+# WXHw+BqFqGwNaBOrHLO8eoqnp7ZAM6CCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -644,29 +1251,30 @@ Finally {
 # 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
 # bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
 # 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
-# tf8R1hSjzSvdN8yWQPT9gzGCBJwwggSYAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# tf8R1hSjzSvdN8yWQPT9gzGCBJ0wggSZAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCtiOYFNQT95ZnT8c7Gj41+
-# WqTioGIYMhfX6OpvvM6olzALBgcqhkjOPQIBBQAERzBFAiAmjkLghXSxR5A8WJM9
-# 99+4g5RiF61F3ob9quuJtGYaOwIhAPk/wYlT0rXDtwRkQClgiUygy5fH40BGYUf5
-# 0y/Qa39RoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
-# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
-# dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
-# MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
-# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTEyNTIxMDQzOFowLwYJ
-# KoZIhvcNAQkEMSIEIOi8DGT6Z3gsXryLEXbedADtXEdD6zn9O2svKbqxYBG5MA0G
-# CSqGSIb3DQEBAQUABIICADxRvqL0N83glWeFoSzuIg5VOjfktu7HwCsXjbM4ivKp
-# lrnhQBzF1HfS/qv0YcEI6yV/qc4EIb6Rx1OJM9wF8Y4aS7HOBlzUMYZOZdeSNbcD
-# tif8bSP3KJvhIFv48JN6rAZhqP+6wvb+GTyWrWTNKaIsHh5QZmN3pEW+FFsvc9/K
-# j/NbEQMiiPg7/tXJ5Td5Sj91oHcIFIbwfzeRZajip8NUqB06AbRJZaq+G8jWGWsa
-# 2dkLKu1HI24tc9AfshhE619OHM/h8ynMuUjD8r/xLYa+f88yN9GU0l8/YWQoR40I
-# zbU8q93bsnsLPIqLiUSBIB6y+VjHoV5lyRYpOaztWjYiNaHWM01gfPVB/XSHXQ6L
-# nFaOp6Ghq8fOUTI1aqtG39Lt/HXlsi68eMZH3uY1Ya1kmsAozfER9cILdtTtNx4s
-# hW9DWRNZwdfuzg8A7qODtQhdxq3rufZcMvYe7LeJXa7MYIheAc+St1UArLVbOX01
-# j14pmdxjYdhNllg5A+XEJHCnRfYcXaQR77jhhu/mPiSYQ+LsSVzE+nqG9qiPsQ1P
-# snfjOX2LCaNC5HSmrg7NYYQEWPjenOQAQrue1w6SXoCrzKHN8qWaSia3buWmPG1Z
-# sXM4X9wL51wUt7TbOhsstDHbmR8rtEaAedvyoJ70TrEVVkyiah789mGOvV59+wnY
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAjP+vWWGwS+MiszZqMPHr+
+# pDDUzhHM6DCev0eC+NQgDTALBgcqhkjOPQIBBQAESDBGAiEArvWmEhHEK2C+OUy1
+# budprbL9ifUGAQvTxnghiemjMF0CIQDnBV4brqUL4OcrQKZryjRZEEC7f/Evw25j
+# uU6d0y9rHaGCAyYwggMiBgkqhkiG9w0BCQYxggMTMIIDDwIBATB9MGkxCzAJBgNV
+# BAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNl
+# cnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBD
+# QTECEAhP3DNPfkVO28MPj/mSGDUwDQYJYIZIAWUDBAIBBQCgaTAYBgkqhkiG9w0B
+# CQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEPFw0yNjEyMjMwNDI0NDVaMC8G
+# CSqGSIb3DQEJBDEiBCACbvSJQ7trE4t3qa0PeXo01gfTbcaZgORK+TDz6OvYcjAN
+# BgkqhkiG9w0BAQEFAASCAgB/7JM46GJvNJwCEF3uNqueO47nIDz0JJNm5hWwVLyO
+# cwZE5hIK6p9gsSOoJYwsF1eHuHJE1xZhtFDO/1bt4bAXO84BgIhViENvmh/336Xp
+# dj99ZYZ217SQ9c3z4AtuxkAP4mhluiRXNWVdS2btZuXc6HpVRMRFErgSzfW6qmlc
+# dRl2QWAyVXQvSyN3390RDndFaNC4NJc0H2lPOUkAqOexN3/rXZgh0jVAiXPxEtlm
+# mdwg7cDpZ8Rsxc0VHbZsktJexq4+YvkIVXeRNV+R18PYGGCLd23K4P71bJ9moXh7
+# oY2fXU2iVnyKtSreL5e4JxSnqmpjE/cX6yXPBzfEG/WmEIXW54UaXcECPBVmtYDm
+# JiC2cDGQ9IvIN/I0Cj6X2HkVCyTu8251Fti+XNSLqNG99wwUldEnBS4rfyJ8c+Ys
+# Bbt9pEUrQDr9WULHMj1BnPt+EKC+Xo3eQVAPrLbNGhshrDGCPg+1mbkhfBlyZMe3
+# cFeTSY4VwQ+qQPXDVw+MFct/eMtNA5Tj2F5WV7Mq6l4cnJ/7bZVveQpOBIXbgLyv
+# cAa4EYIZkq21GkNQ/kbkMWPcKmjwRIXXSRFpeY08C9Ru3yVM73bzjSzcgbpFDUUs
+# P/1M1vVF8xOTQKsUQFRfcBcA659AXYCeYYceUsU9ikvfG7pQjPS0wNVySeFMk0iv
+# iw==
 # SIG # End signature block

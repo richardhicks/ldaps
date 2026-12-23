@@ -1,25 +1,37 @@
 <#
 
 .SYNOPSIS
-    Registers a scheduled task that runs Update-DcLdapsCertificate.ps1 whenever a new server authentication certificate is installed in the local machine certificate store on a domain controller deployed behind a load balancer for highly available LDAP over TLS (LDAPS).
+    Registers a scheduled task that runs Update-DcLdapsCertificate.ps1 when a new server authentication certificate is installed in the local machine certificate store, at startup, and daily, on a domain controller deployed behind a load balancer for highly available LDAP over TLS (LDAPS).
 
 .DESCRIPTION
     This script is intended for domain controllers deployed behind a load balancer to provide a highly available LDAPS service. Clients connect to a single LDAPS service name (for example, ldaps.lab.richardhicks.net) that resolves to the load balancer's virtual IP address, so every domain controller in the pool must serve a certificate that includes that name in the subject alternative name. Run this script on each domain controller in the pool.
 
     Certificate autoenrollment places a new or renewed LDAPS certificate in the local machine personal store, but Active Directory Domain Services (AD DS) does not use it until it is copied to the NTDS service certificate store. This script registers a scheduled task that runs Update-DcLdapsCertificate.ps1 in response to the certificate installation event, so the NTDS store is updated as soon as autoenrollment completes.
 
-    The task is triggered only by events. It has no time-based trigger and never runs on a schedule. The trigger subscribes to the Microsoft-Windows-CertificateServicesClient-Lifecycle-System/Operational log and fires on event ID 1006 (a new certificate has been installed) or event ID 1001 (a certificate has been replaced) where the certificate was installed in the machine context and includes the Server Authentication enhanced key usage. Certificates installed in a user context, and machine certificates without the Server Authentication EKU, do not trigger the task. A one minute delay is applied before the task starts so autoenrollment has finished writing the certificate and private key.
+    The task has three triggers:
+
+    - Certificate installation. The task runs on event ID 1006 (a new certificate has been installed) in the Microsoft-Windows-CertificateServicesClient-Lifecycle-System/Operational log. Only machine certificates with the Server Authentication enhanced key usage are included. Event ID 1006 is logged for both new and renewed certificates. A one minute delay is applied so autoenrollment has finished writing the certificate and private key.
+    - Startup. The task runs five minutes after the domain controller starts.
+    - Daily. The task runs once a day between 3:00 AM and 4:00 AM local time.
+
+    The startup and daily runs retry an update that was missed or failed, for example because a certificate revocation list was temporarily unreachable. They also bind a qualifying certificate that was already installed when the task was registered.
 
     The following actions are performed:
 
-    - Verifies that Update-DcLdapsCertificate.ps1 exists at the specified path.
-    - Ensures the Microsoft-Windows-CertificateServicesClient-Lifecycle-System/Operational event log is enabled. This log is the source of the trigger event and is enabled by default, but is re-enabled if it has been turned off.
-    - Sets the AEEventLogLevel registry value to 0 so autoenrollment writes detailed events to the Application log. This does not affect the trigger but provides a record of each autoenrollment pass for troubleshooting.
-    - Registers the scheduled task to run as SYSTEM with highest privileges, using Windows PowerShell to execute Update-DcLdapsCertificate.ps1 with the specified template OID and LDAPS service name. Update-DcLdapsCertificate.ps1 writes its own transcript log with verbose output always enabled, so no additional logging parameters are passed. An existing task with the same name is replaced.
+    - Verifies that the computer is a domain controller and that Update-DcLdapsCertificate.ps1 exists at the specified path. Also verifies that Update-DcLdapsCertificate.ps1 supports the requested parameters and does not depend on additional PowerShell modules, and, if a template name is specified, that the template exists in Active Directory.
+    - Ensures the Microsoft-Windows-CertificateServicesClient-Lifecycle-System/Operational event log is enabled. This log is the source of the certificate events and is enabled by default, but is re-enabled if it has been turned off.
+    - If -EnableAutoEnrollmentLogging is specified, sets the AEEventLogLevel registry value to 0 so autoenrollment writes detailed events to the Application log. This does not affect the trigger but provides a record of each autoenrollment pass for troubleshooting.
+    - Copies Update-DcLdapsCertificate.ps1 to %ProgramFiles%\RMHCI\Scripts, where only administrators can change it, and warns if the copy does not have a valid signature. The task runs this copy. To deploy a new version of Update-DcLdapsCertificate.ps1, run this script again.
+    - Registers the scheduled task to run as SYSTEM with highest privileges, using Windows PowerShell to execute Update-DcLdapsCertificate.ps1 with the specified certificate template and LDAPS service name. Update-DcLdapsCertificate.ps1 writes its own transcript log with verbose output enabled by default, so no additional logging parameters are passed. An existing task with the same name is replaced.
 
-    Because certificate installation events are also raised when a certificate is installed manually, the task can run in response to a manual installation of a qualifying certificate. Update-DcLdapsCertificate.ps1 is idempotent and only binds a certificate issued from the specified template that includes the LDAPS service name, so this has no effect unless the installed certificate qualifies.
+    Because certificate installation events are also raised when a certificate is installed manually, the task can run in response to a manual installation of a qualifying certificate. Update-DcLdapsCertificate.ps1 is idempotent and only binds a certificate issued from the specified template that includes the LDAPS service name, so the certificate bound for LDAPS does not change unless the installed certificate qualifies.
 
-    All changes support -WhatIf and -Confirm. This script requires Administrator privileges and Windows PowerShell 5.1.
+    A transcript of each run, including -WhatIf runs, is written to %ProgramData%\RMHCI\PowerShell\Register-DcLdapsCertificateTask.log. The log file is overwritten on each run. To prevent the log from being tampered with, permissions on %ProgramData%\RMHCI and %ProgramData%\RMHCI\PowerShell are set on each run to allow access by SYSTEM and Administrators only. Other scripts that write to these folders must run elevated.
+
+    All changes other than logging support -WhatIf and -Confirm. This script requires Administrator privileges and Windows PowerShell 5.1.
+
+.PARAMETER TemplateName
+    The name or display name of the certificate template used to issue the LDAPS certificate. The name is passed to Update-DcLdapsCertificate.ps1, which resolves it to the template OID each time the task runs. Requires Update-DcLdapsCertificate.ps1 version 2.0 or later. If the name contains any of the characters " \ % $ or begins with a dash, use TemplateOid instead. Use either TemplateName or TemplateOid, not both.
 
 .PARAMETER TemplateOid
     The object identifier (OID) of the certificate template used to issue the LDAPS certificate. This value is passed to Update-DcLdapsCertificate.ps1 each time the task runs.
@@ -28,31 +40,42 @@
     The fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example ldaps.lab.richardhicks.net. This value is passed to Update-DcLdapsCertificate.ps1 each time the task runs, and only certificates that include this name in the subject alternative name are bound. The domain controller's own fully qualified domain name is not required to be present on the certificate.
 
 .PARAMETER ScriptPath
-    The full path to Update-DcLdapsCertificate.ps1. The default is a file of that name in the same folder as this script. The file must exist when the task is registered.
+    The path to Update-DcLdapsCertificate.ps1, or to the folder that contains it. The default is a file of that name in the same folder as this script. The file is copied to %ProgramFiles%\RMHCI\Scripts, so the original is not needed after the task is registered.
 
 .PARAMETER TaskName
-    The name of the scheduled task. The default is 'Update DC LDAPS Certificate'.
+    The name of the scheduled task. The default is 'Update DC LDAPS Certificate'. The task is created in the root task folder, and an existing task with the same name is replaced.
+
+.PARAMETER KeepExisting
+    Passes -KeepExisting to Update-DcLdapsCertificate.ps1 so other certificates in the NTDS service store are not removed. Requires Update-DcLdapsCertificate.ps1 version 2.0 or later.
+
+.PARAMETER EnableAutoEnrollmentLogging
+    Enables detailed autoenrollment logging in the Application log. This is a machine-wide setting that affects all certificate autoenrollment on the domain controller. It is not required for the scheduled task to work.
 
 .INPUTS
     None.
 
 .OUTPUTS
-    None. Progress is reported using Write-Verbose.
+    None. The result is reported using Write-Information, and detailed progress using Write-Verbose.
 
 .EXAMPLE
-    .\Register-DcLdapsCertificateTask.ps1 -TemplateOid '1.3.6.1.4.1.311.21.8.8722825.6961687.14830235.11733548.12561660.205.9081263.14230042' -LdapsServiceName 'ldaps.lab.richardhicks.net'
+    .\Register-DcLdapsCertificateTask.ps1 -TemplateName 'LDAPS' -LdapsServiceName 'ldaps.lab.richardhicks.net'
 
     Registers the scheduled task using Update-DcLdapsCertificate.ps1 from the same folder as this script. Each time the task runs, only certificates issued from the specified template that include ldaps.lab.richardhicks.net in the subject alternative name are bound.
 
 .EXAMPLE
-    .\Register-DcLdapsCertificateTask.ps1 -TemplateOid '1.3.6.1.4.1.311.21.8.8722825.6961687.14830235.11733548.12561660.205.9081263.14230042' -LdapsServiceName 'ldaps.lab.richardhicks.net' -ScriptPath 'C:\Scripts\Update-DcLdapsCertificate.ps1' -Verbose
+    .\Register-DcLdapsCertificateTask.ps1 -TemplateName 'LDAPS' -LdapsServiceName 'ldaps.lab.richardhicks.net' -ScriptPath 'C:\Scripts\Update-DcLdapsCertificate.ps1' -Verbose
 
-    Registers the scheduled task using a copy of Update-DcLdapsCertificate.ps1 in C:\Scripts, with detailed progress output.
+    Installs Update-DcLdapsCertificate.ps1 from C:\Scripts and registers the scheduled task, with detailed progress output.
 
 .EXAMPLE
-    .\Register-DcLdapsCertificateTask.ps1 -TemplateOid '1.3.6.1.4.1.311.21.8.8722825.6961687.14830235.11733548.12561660.205.9081263.14230042' -LdapsServiceName 'ldaps.lab.richardhicks.net' -WhatIf
+    .\Register-DcLdapsCertificateTask.ps1 -TemplateName 'LDAPS' -LdapsServiceName 'ldaps.lab.richardhicks.net' -WhatIf
 
-    Shows the event log, registry, and scheduled task changes that would be made without making them.
+    Shows the event log, script installation, and scheduled task changes that would be made without making them.
+
+.EXAMPLE
+    .\Register-DcLdapsCertificateTask.ps1 -TemplateOid '1.3.6.1.4.1.311.21.8.8722825.6961687.14830235.11733548.12561660.205.9081263.14230042' -LdapsServiceName 'ldaps.lab.richardhicks.net'
+
+    Registers the scheduled task using the template OID instead of its name.
 
 .LINK
     https://github.com/richardhicks/ldaps/blob/master/Register-DcLdapsCertificateTask.ps1
@@ -64,9 +87,9 @@
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        1.0
+    Version:        2.0
     Creation Date:  September 21, 2026
-    Last Updated:   September 21, 2026
+    Last Updated:   December 22, 2026
     Author:         Richard Hicks
     Organization:   Richard M. Hicks Consulting, Inc.
     Contact:        rich@richardhicks.com
@@ -75,14 +98,20 @@
 #>
 
 #Requires -Version 5.1
+#Requires -PSEdition Desktop
 #Requires -RunAsAdministrator
 
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'TemplateName')]
 [OutputType([void])]
 
 Param (
 
-    [Parameter(Mandatory, HelpMessage = 'Enter the OID of the certificate template used to issue the LDAPS certificate.')]
+    # The excluded characters have special meaning in the task's command line or are expanded by Task Scheduler
+    [Parameter(Mandatory, ParameterSetName = 'TemplateName', HelpMessage = 'Enter the name or display name of the certificate template used to issue the LDAPS certificate.')]
+    [ValidatePattern('^(?![-\u2013-\u2015])[^"\\%$\x00-\x1F]+$')]
+    [string]$TemplateName,
+
+    [Parameter(Mandatory, ParameterSetName = 'TemplateOid', HelpMessage = 'Enter the OID of the certificate template used to issue the LDAPS certificate.')]
     [ValidatePattern('^\d+(\.\d+)+$')]
     [string]$TemplateOid,
 
@@ -93,14 +122,73 @@ Param (
     [ValidateNotNullOrEmpty()]
     [string]$ScriptPath = (Join-Path -Path $PSScriptRoot -ChildPath 'Update-DcLdapsCertificate.ps1'),
 
-    [ValidateNotNullOrEmpty()]
-    [string]$TaskName = 'Update DC LDAPS Certificate'
+    [ValidatePattern('^[^\\/:*?"<>|\[\]]+$')]
+    [string]$TaskName = 'Update DC LDAPS Certificate',
+
+    [switch]$KeepExisting,
+
+    [switch]$EnableAutoEnrollmentLogging
 
 )
 
 $ErrorActionPreference = 'Stop'
 
-# Event log that records certificate lifecycle events for the local machine and user stores. Event 1006 is raised when a new certificate is installed and event 1001 when a certificate is replaced.
+# Tests whether a certificate template with the specified name or display name exists in this domain controller's copy of Active Directory
+Function Test-CertificateTemplate {
+
+    [CmdletBinding()]
+    [OutputType([bool])]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [string]$Name
+
+    )
+
+    $RootDse = $null
+    $SearchRoot = $null
+    $Searcher = $null
+
+    Try {
+
+        $RootDse = New-Object -TypeName System.DirectoryServices.DirectoryEntry -ArgumentList 'LDAP://localhost/RootDSE'
+
+        Try {
+
+            $ConfigurationNamingContext = [string]$RootDse.psbase.Properties['configurationNamingContext'][0]
+
+        }
+
+        Catch {
+
+            Throw "Unable to look up certificate template '$Name' because Active Directory is not available on this domain controller. No changes were made. Error: $($_.Exception.Message)"
+
+        }
+
+        $SearchRoot = New-Object -TypeName System.DirectoryServices.DirectoryEntry -ArgumentList "LDAP://localhost/CN=Certificate Templates,CN=Public Key Services,CN=Services,$ConfigurationNamingContext"
+
+        # Escape characters that have special meaning in an LDAP filter. The backslash must be escaped first.
+        $EscapedName = $Name.Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29')
+
+        $Searcher = New-Object -TypeName System.DirectoryServices.DirectorySearcher -ArgumentList $SearchRoot
+        $Searcher.Filter = "(&(objectClass=pKICertificateTemplate)(|(cn=$EscapedName)(displayName=$EscapedName)))"
+        Return ($null -ne $Searcher.FindOne())
+
+    }
+
+    Finally {
+
+        # PowerShell connects to the server when a method is called on a DirectoryEntry object. Using psbase avoids this, so cleanup cannot fail and hide the original error.
+        If ($Searcher) { $Searcher.Dispose() }
+        If ($SearchRoot) { $SearchRoot.psbase.Dispose() }
+        If ($RootDse) { $RootDse.psbase.Dispose() }
+
+    }
+
+}
+
+# Event log that records certificate lifecycle events. Event 1006 is raised when a new certificate is installed, including when a certificate is renewed.
 $LifecycleLogName = 'Microsoft-Windows-CertificateServicesClient-Lifecycle-System/Operational'
 $LifecycleProviderName = 'Microsoft-Windows-CertificateServicesClient-Lifecycle-System'
 
@@ -111,126 +199,346 @@ $ServerAuthEkuOid = '1.3.6.1.5.5.7.3.1'
 $AutoEnrollmentKeyPath = 'HKLM:\SOFTWARE\Microsoft\Cryptography\AutoEnrollment'
 $AutoEnrollmentLogValueName = 'AEEventLogLevel'
 
-# Delay between the trigger event and task start, in ISO 8601 duration format. Allows autoenrollment to finish writing the certificate and private key.
-$TriggerDelay = 'PT1M'
+# Protected folder the update script is copied to. Only administrators can write to folders under Program Files.
+$InstallPath = Join-Path -Path $env:ProgramFiles -ChildPath 'RMHCI\Scripts'
+$InstalledScript = Join-Path -Path $InstallPath -ChildPath 'Update-DcLdapsCertificate.ps1'
 
-# Verify the script to be executed exists before registering a task that depends on it, then resolve it to a full path for the task action
-If (-not (Test-Path -Path $ScriptPath -PathType Leaf)) {
+# The task is registered in the root task folder
+$TaskPath = '\'
 
-    Throw "Update-DcLdapsCertificate.ps1 was not found at '$ScriptPath'. Specify the correct location using the -ScriptPath parameter."
+# Delay between a certificate event and task start, in ISO 8601 duration format. Allows autoenrollment to finish writing the certificate and private key.
+$EventDelay = 'PT1M'
 
-}
+# Delay after startup, in ISO 8601 duration format. Allows AD DS and the network to become available.
+$StartupDelay = 'PT5M'
 
-$ScriptPath = (Resolve-Path -Path $ScriptPath).Path
-Write-Verbose "Using script '$ScriptPath'."
+# Time of the daily run. A random delay of up to one hour is added so domain controllers in the pool do not all run at once.
+$DailyTime = '3:00 AM'
 
-# Ensure the certificate lifecycle event log is enabled. The scheduled task cannot trigger if this log is disabled.
-$LogConfiguration = New-Object -TypeName System.Diagnostics.Eventing.Reader.EventLogConfiguration -ArgumentList $LifecycleLogName
+# Transcript location
+$LogRoot = Join-Path -Path $env:ProgramData -ChildPath 'RMHCI'
+$LogPath = Join-Path -Path $LogRoot -ChildPath 'PowerShell'
+$LogFile = Join-Path -Path $LogPath -ChildPath 'Register-DcLdapsCertificateTask.log'
+$TranscriptStarted = $false
 
-If ($LogConfiguration.IsEnabled) {
+# The Finally block guarantees the transcript is stopped whether the script completes normally or terminates with an error
+Try {
 
-    Write-Verbose "Event log '$LifecycleLogName' is enabled."
+    # Create the log folders and restrict them to SYSTEM and Administrators. Folders under ProgramData otherwise inherit permissions that allow any user to create files, which could be used to redirect the log to another file. Logging ignores -WhatIf and -Confirm so every run is recorded.
+    ForEach ($Folder in $LogRoot, $LogPath) {
 
-}
+        $FolderItem = New-Item -Path $Folder -ItemType Directory -Force -WhatIf:$false -Confirm:$false
 
-ElseIf ($PSCmdlet.ShouldProcess($LifecycleLogName, 'Enable event log')) {
+        If ($FolderItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
 
-    $LogConfiguration.IsEnabled = $true
-    $LogConfiguration.SaveChanges()
-    Write-Verbose "Event log '$LifecycleLogName' enabled."
+            Throw "Log folder '$Folder' is a reparse point. Remove it and run the script again. No changes were made."
 
-}
+        }
 
-# Ensure autoenrollment events are logged to the Application log
-$CurrentLogLevel = (Get-ItemProperty -Path $AutoEnrollmentKeyPath -Name $AutoEnrollmentLogValueName -ErrorAction SilentlyContinue).$AutoEnrollmentLogValueName
-
-If ($CurrentLogLevel -eq 0) {
-
-    Write-Verbose "Autoenrollment event logging is already enabled ($AutoEnrollmentLogValueName = 0)."
-
-}
-
-ElseIf ($PSCmdlet.ShouldProcess("$AutoEnrollmentKeyPath\$AutoEnrollmentLogValueName", 'Set value to 0 to enable autoenrollment event logging')) {
-
-    If (-not (Test-Path -Path $AutoEnrollmentKeyPath)) {
-
-        [void](New-Item -Path $AutoEnrollmentKeyPath -Force)
+        $FolderAcl = New-Object -TypeName System.Security.AccessControl.DirectorySecurity
+        $FolderAcl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', [System.Security.AccessControl.AccessControlSections]'Access, Owner')
+        $FolderItem.SetAccessControl($FolderAcl)
 
     }
 
-    Set-ItemProperty -Path $AutoEnrollmentKeyPath -Name $AutoEnrollmentLogValueName -Value 0 -Type DWord
-    Write-Verbose "Autoenrollment event logging enabled ($AutoEnrollmentLogValueName = 0)."
+    # Delete any existing log rather than overwriting it. If the file is a link, this removes the link and not its target.
+    If (Test-Path -LiteralPath $LogFile) {
 
-}
+        Remove-Item -LiteralPath $LogFile -Force -WhatIf:$false -Confirm:$false
 
-# Event subscription for the task trigger. Matches a new or replaced certificate in the machine store that includes the Server Authentication EKU.
-$Subscription = @"
+    }
+
+    [void](Start-Transcript -Path $LogFile -WhatIf:$false -Confirm:$false)
+    $TranscriptStarted = $true
+
+    # The NTDS service certificate store is only meaningful on a domain controller (ProductType 2)
+    If ((Get-CimInstance -ClassName Win32_OperatingSystem).ProductType -ne 2) {
+
+        Throw 'This script must be run on a domain controller. No changes were made.'
+
+    }
+
+    # If a folder was specified, look for the update script in it
+    If (Test-Path -LiteralPath $ScriptPath -PathType Container) {
+
+        $ScriptPath = Join-Path -Path $ScriptPath -ChildPath 'Update-DcLdapsCertificate.ps1'
+
+    }
+
+    # Verify the update script exists before registering a task that depends on it. ProviderPath is used because Path can return a drive name that only exists in the current PowerShell session.
+    If (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
+
+        Throw "Update-DcLdapsCertificate.ps1 was not found at '$ScriptPath'. Specify the correct location using the -ScriptPath parameter. No changes were made."
+
+    }
+
+    $ScriptPath = (Resolve-Path -LiteralPath $ScriptPath).ProviderPath
+    Write-Verbose "Using script '$ScriptPath'."
+
+    # Verify the update script supports the parameters the task will use. An earlier version would fail before it could log the reason. The script is parsed, not run.
+    $RequiredParameters = @($PSCmdlet.ParameterSetName, 'LdapsServiceName')
+
+    If ($KeepExisting) {
+
+        $RequiredParameters += 'KeepExisting'
+
+    }
+
+    $ScriptAst = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$null)
+    $SupportedParameters = @($ScriptAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    $MissingParameters = @($RequiredParameters | Where-Object { $SupportedParameters -notcontains $_ })
+
+    If ($MissingParameters.Count -gt 0) {
+
+        Throw "'$ScriptPath' does not support the following parameter(s): $($MissingParameters -join ', '). Use a later version of Update-DcLdapsCertificate.ps1. No changes were made."
+
+    }
+
+    # Versions of the update script earlier than 2.0 require a module that may not be available to SYSTEM
+    If ($ScriptAst.ScriptRequirements.RequiredModules.Count -gt 0) {
+
+        Throw "'$ScriptPath' requires the following module(s): $($ScriptAst.ScriptRequirements.RequiredModules.Name -join ', '). Use Update-DcLdapsCertificate.ps1 version 2.0 or later, which does not require any modules. No changes were made."
+
+    }
+
+    # Verify the template exists so a mistyped name is found now rather than when the task runs. The update script performs the full validation.
+    If ($PSCmdlet.ParameterSetName -eq 'TemplateName') {
+
+        If (-not (Test-CertificateTemplate -Name $TemplateName)) {
+
+            Throw "Certificate template '$TemplateName' was not found in Active Directory. No changes were made."
+
+        }
+
+        Write-Verbose "Found certificate template '$TemplateName' in Active Directory."
+
+    }
+
+    # Ensure the certificate lifecycle event log is enabled. Certificate events cannot start the task if this log is disabled.
+    $LogConfiguration = New-Object -TypeName System.Diagnostics.Eventing.Reader.EventLogConfiguration -ArgumentList $LifecycleLogName
+
+    Try {
+
+        If ($LogConfiguration.IsEnabled) {
+
+            Write-Verbose "Event log '$LifecycleLogName' is enabled."
+
+        }
+
+        ElseIf ($PSCmdlet.ShouldProcess($LifecycleLogName, 'Enable event log')) {
+
+            $LogConfiguration.IsEnabled = $true
+            $LogConfiguration.SaveChanges()
+            Write-Verbose "Event log '$LifecycleLogName' enabled."
+
+        }
+
+        ElseIf (-not $WhatIfPreference) {
+
+            Throw "Event log '$LifecycleLogName' is disabled and was not enabled. The scheduled task was not registered."
+
+        }
+
+    }
+
+    Finally {
+
+        $LogConfiguration.Dispose()
+
+    }
+
+    # Log autoenrollment events to the Application log if requested
+    If ($EnableAutoEnrollmentLogging) {
+
+        $CurrentLogLevel = (Get-ItemProperty -Path $AutoEnrollmentKeyPath -Name $AutoEnrollmentLogValueName -ErrorAction SilentlyContinue).$AutoEnrollmentLogValueName
+
+        If ($CurrentLogLevel -eq 0) {
+
+            Write-Verbose "Autoenrollment event logging is already enabled ($AutoEnrollmentLogValueName = 0)."
+
+        }
+
+        ElseIf ($PSCmdlet.ShouldProcess("$AutoEnrollmentKeyPath\$AutoEnrollmentLogValueName", 'Set value to 0 to enable autoenrollment event logging')) {
+
+            If (-not (Test-Path -Path $AutoEnrollmentKeyPath)) {
+
+                [void](New-Item -Path $AutoEnrollmentKeyPath -Force -Confirm:$false)
+
+            }
+
+            Set-ItemProperty -Path $AutoEnrollmentKeyPath -Name $AutoEnrollmentLogValueName -Value 0 -Type DWord -Confirm:$false
+            Write-Verbose "Autoenrollment event logging enabled ($AutoEnrollmentLogValueName = 0)."
+
+        }
+
+    }
+
+    # Copy the update script to the protected folder. The task runs as SYSTEM, so it must not run a file that other users can change.
+    If ($ScriptPath -eq $InstalledScript) {
+
+        Write-Verbose "The update script is already located at '$InstalledScript'. No copy required."
+
+    }
+
+    ElseIf ($PSCmdlet.ShouldProcess($InstalledScript, "Install update script from '$ScriptPath'")) {
+
+        [void](New-Item -Path $InstallPath -ItemType Directory -Force -Confirm:$false)
+        Copy-Item -LiteralPath $ScriptPath -Destination $InstalledScript -Force -Confirm:$false
+        Write-Verbose "Copied '$ScriptPath' to '$InstalledScript'."
+
+    }
+
+    ElseIf (-not $WhatIfPreference) {
+
+        Throw "The update script was not copied to '$InstalledScript'. The scheduled task was not registered."
+
+    }
+
+    # The task bypasses execution policy, so an invalid signature does not prevent it from running. Warn so a modified or unsigned script is noticed.
+    If (Test-Path -LiteralPath $InstalledScript) {
+
+        $Signature = Get-AuthenticodeSignature -LiteralPath $InstalledScript
+
+        If ($Signature.Status -ne 'Valid') {
+
+            Write-Warning "'$InstalledScript' does not have a valid signature ($($Signature.Status))."
+
+        }
+
+    }
+
+    # Event subscription for the task trigger. Matches a new certificate in the machine store that includes the Server Authentication EKU. A renewal also raises event 1001 (a certificate has been replaced), which is not included because it would run the task a second time.
+    $Subscription = @"
 <QueryList>
   <Query Id="0" Path="$LifecycleLogName">
-    <Select Path="$LifecycleLogName">
-      *[System[Provider[@Name='$LifecycleProviderName'] and (EventID=1001 or EventID=1006)]]
-      and
-      *[UserData/CertNotificationData[@Context='Machine']/CertificateDetails/EKUs/EKU[@OID='$ServerAuthEkuOid']]
-    </Select>
+    <Select Path="$LifecycleLogName">*[System[Provider[@Name='$LifecycleProviderName'] and EventID=1006]] and *[UserData/CertNotificationData[@Context='Machine']/CertificateDetails/EKUs/EKU[@OID='$ServerAuthEkuOid']]</Select>
   </Query>
 </QueryList>
 "@
 
-# Build the event trigger. New-ScheduledTaskTrigger does not support event triggers, so the trigger is created directly from the Task Scheduler CIM class.
-$TriggerClass = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
-$Trigger = New-CimInstance -CimClass $TriggerClass -ClientOnly
-$Trigger.Subscription = $Subscription
-$Trigger.Delay = $TriggerDelay
-$Trigger.Enabled = $true
+    # Build the event trigger. New-ScheduledTaskTrigger does not support event triggers, so the trigger is created directly from the Task Scheduler CIM class.
+    $TriggerClass = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
+    $EventTrigger = New-CimInstance -CimClass $TriggerClass -ClientOnly
+    $EventTrigger.Subscription = $Subscription
+    $EventTrigger.Delay = $EventDelay
+    $EventTrigger.Enabled = $true
 
-# Action: run the update script with Windows PowerShell, bypassing execution policy and hiding the window. The update script enables verbose output itself so its transcript is complete without any additional parameters.
-$Argument = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -TemplateOid {1} -LdapsServiceName {2}' -f $ScriptPath, $TemplateOid, $LdapsServiceName
-$Action = New-ScheduledTaskAction -Execute 'PowerShell.exe' -Argument $Argument
+    # Startup and daily triggers retry an update that was missed or failed, for example because a CRL was unreachable or the server restarted before the task ran
+    $StartupTrigger = New-ScheduledTaskTrigger -AtStartup
+    $StartupTrigger.Delay = $StartupDelay
+    $DailyTrigger = New-ScheduledTaskTrigger -Daily -At $DailyTime -RandomDelay (New-TimeSpan -Minutes 60)
 
-# Principal: run as SYSTEM with highest privileges. The NTDS service certificate store and the private key require this level of access.
-$Principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    # Action: run the update script with Windows PowerShell, bypassing execution policy and hiding the window. The update script enables verbose output itself so its transcript is complete without any additional parameters.
+    $PowerShellPath = Join-Path -Path $env:SystemRoot -ChildPath 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
-# Settings: a single instance at a time, with a time limit so a hung run cannot block the next trigger
-$Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    If ($PSCmdlet.ParameterSetName -eq 'TemplateName') {
 
-$Description = "Runs Update-DcLdapsCertificate.ps1 to bind a newly installed certificate issued from template $TemplateOid and containing the LDAPS service name $LdapsServiceName to the NTDS service certificate store for load balanced LDAPS. Triggered by certificate lifecycle events 1001 and 1006. This task has no time-based trigger."
-
-# Register the task, replacing any existing task with the same name
-If ($PSCmdlet.ShouldProcess("Scheduled task '$TaskName'", 'Register event-triggered task')) {
-
-    $TaskParams = @{
-
-        TaskName    = $TaskName
-        Description = $Description
-        Action      = $Action
-        Trigger     = $Trigger
-        Principal   = $Principal
-        Settings    = $Settings
-        Force       = $true
+        $TemplateArgument = '-TemplateName "{0}"' -f $TemplateName
+        $TemplateLabel = "'$TemplateName'"
 
     }
 
-    [void](Register-ScheduledTask @TaskParams)
+    Else {
 
-    # Confirm the registered task carries exactly one trigger and that it is an event trigger
-    $RegisteredTask = Get-ScheduledTask -TaskName $TaskName
-    $TriggerTypes = @($RegisteredTask.Triggers | ForEach-Object { $_.CimClass.CimClassName })
-
-    If ($TriggerTypes.Count -ne 1 -or $TriggerTypes[0] -ne 'MSFT_TaskEventTrigger') {
-
-        Throw "Scheduled task '$TaskName' was registered but its trigger configuration is not as expected. Trigger types: $($TriggerTypes -join ', ')"
+        $TemplateArgument = "-TemplateOid $TemplateOid"
+        $TemplateLabel = $TemplateOid
 
     }
 
-    Write-Verbose "Scheduled task '$TaskName' registered with a single event trigger on '$LifecycleLogName'."
+    $Argument = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" {1} -LdapsServiceName {2}' -f $InstalledScript, $TemplateArgument, $LdapsServiceName
+
+    If ($KeepExisting) {
+
+        $Argument += ' -KeepExisting'
+
+    }
+
+    $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument $Argument
+
+    # Principal: run as SYSTEM with highest privileges. The NTDS service certificate store and the private key require this level of access.
+    $Principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+
+    # Settings: a single instance at a time, with a time limit so a hung run cannot block later runs. A run requested while another is in progress is queued so a certificate installed during a run is not missed. A daily run missed while the server was off starts when it is next available.
+    $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances Queue -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+
+    $Description = "Runs Update-DcLdapsCertificate.ps1 to bind the most recently issued certificate from template $TemplateLabel containing the LDAPS service name $LdapsServiceName to the NTDS service certificate store for load balanced LDAPS. Triggered by certificate lifecycle event 1006, at startup, and daily."
+
+    # Register the task, replacing any existing task with the same name
+    If ($PSCmdlet.ShouldProcess("Scheduled task '$TaskName'", 'Register task with event, startup, and daily triggers')) {
+
+        $TaskParams = @{
+
+            TaskName    = $TaskName
+            TaskPath    = $TaskPath
+            Description = $Description
+            Action      = $Action
+            Trigger     = $EventTrigger, $StartupTrigger, $DailyTrigger
+            Principal   = $Principal
+            Settings    = $Settings
+            Force       = $true
+
+        }
+
+        [void](Register-ScheduledTask @TaskParams)
+
+        # Confirm the registered task has exactly the expected triggers. If not, remove it so an incorrectly configured task is not left behind.
+        $ExpectedTriggers = 'MSFT_TaskBootTrigger, MSFT_TaskDailyTrigger, MSFT_TaskEventTrigger'
+        $RegisteredTask = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+        $RegisteredTriggers = @($RegisteredTask.Triggers | ForEach-Object { $_.CimClass.CimClassName } | Sort-Object) -join ', '
+
+        If ($RegisteredTriggers -ne $ExpectedTriggers) {
+
+            Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false
+            Throw "Scheduled task '$TaskName' was removed because its triggers were not registered as expected. Expected: $ExpectedTriggers. Found: $RegisteredTriggers."
+
+        }
+
+        Write-Information "Scheduled task '$TaskName' was registered and runs '$InstalledScript' as SYSTEM." -InformationAction Continue
+
+    }
+
+    ElseIf (-not $WhatIfPreference) {
+
+        Write-Warning "Scheduled task '$TaskName' was not registered."
+
+    }
+
+}
+
+Catch {
+
+    # Record the error in the transcript before it is stopped, then pass the original error to the caller
+    Write-Warning "Register-DcLdapsCertificateTask failed at line $($_.InvocationInfo.ScriptLineNumber). $($_.Exception.Message)"
+    Throw
+
+}
+
+Finally {
+
+    # Stop the transcript only if this script started it. Stop-Transcript throws if the host already stopped transcribing, and that must not mask an error raised by the script itself.
+    If ($TranscriptStarted) {
+
+        Try {
+
+            [void](Stop-Transcript)
+
+        }
+
+        Catch {
+
+            Write-Verbose 'Transcript was not running.'
+
+        }
+
+    }
 
 }
 
 # SIG # Begin signature block
-# MIIk6wYJKoZIhvcNAQcCoIIk3DCCJNgCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAPp2NpPXQqqyOB
-# W5q8+4Fm/9M24Xlpa2TE4vwlv+iI5qCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCDk8zNl+eD5OYB
+# BF2OG5OQJ8faYcpl6hjrtIK7CTcyFqCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -399,29 +707,29 @@ If ($PSCmdlet.ShouldProcess("Scheduled task '$TaskName'", 'Register event-trigge
 # 3FLje1O5b3HR5eHs0NzU/+xX7NbEdcofy0W3Wdwd1XOqtlpg/JgwtKfZM5dqO94l
 # bUveOiJBI+xZEbGRsMNbXmMREUTgu+Oca7Y73MPWcslIx2VhkSKSXjDbD6rgg39H
 # 5Mh7QfieAIjWagkJNt68Yfim6cjEzVSiLSeZfdkr5dtFPTW6jATlWJdYeeDRGCya
-# tf8R1hSjzSvdN8yWQPT9gzGCBJswggSXAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
+# tf8R1hSjzSvdN8yWQPT9gzGCBJwwggSYAgEBMH0waTELMAkGA1UEBhMCVVMxFzAV
 # BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2VydCBUcnVzdGVk
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAusq8xAZWYIGjKBw15tolL
-# K7L/IL6sdjHPApp5kmruGTALBgcqhkjOPQIBBQAERjBEAiAY4WG8vxgtLlAB+K/o
-# r/EhKQAv+NdRQjD1I3djm80/NQIgacyprJ0I9aaZohUjTLBXp0GhRzGfDUh7yr5/
-# 6OQxeCShggMmMIIDIgYJKoZIhvcNAQkGMYIDEzCCAw8CAQEwfTBpMQswCQYDVQQG
-# EwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERpZ2lDZXJ0
-# IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIwMjUgQ0Ex
-# AhAIT9wzT35FTtvDD4/5khg1MA0GCWCGSAFlAwQCAQUAoGkwGAYJKoZIhvcNAQkD
-# MQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYwOTIxMjIyNjMzWjAvBgkq
-# hkiG9w0BCQQxIgQgPy60uokTnYXLVv1HHdqvCyX2K3csVoz4hy3+xHprWMcwDQYJ
-# KoZIhvcNAQEBBQAEggIAeGkWWcG9eJCN+DlR2fAEM4lisHFGv3JrwZpl/NNRcyZy
-# msFeBCrt8LT3BkyBSTnW8lxZUlji24Ugus4DGF3iKVW9Mgu0BNL7LBkQpQwn71jY
-# LKLRv3Qt4Cu/+VlFwUB6nMyvy16u0AW8XBfSzj0w8u7Jedzmktw1vOY9ppOT/7xo
-# 5sqbZWV8Nlpnkm2P4X171AOglAXdBl1QzSgzlcg9SmvcZvCI4z7KAmjj9ds8X+iU
-# LgZn0ag/Wcgl3XqfxNu+A9dyiyM53X/J7wJmXW2fwQPaWZp/+1ihe9b27dlzY6mS
-# I/Cuew8FND5AI7in4RSRZS9CqgrYF4++qbeDN+rKtwemZBjXMOEe5eMFhLqVL7qo
-# aRGahlRuVgmpY4kq8Z9Lu7i5inkVdC2EelafudqoBFXyg1WZsMv3Qxwo6AUBavVd
-# +RVCWZzF4xC5JLEALsvyWXJuSSQ7AHHFzwAYOuIgbJZRYARhHh4i74A6QQuV6VAf
-# Yh3dhh3CO1LhcohC5aiTrwAgG4roYerxNgV53wWZtIRKNcFNEEbF1vpK1kyESz7l
-# YpaFwBYzBtHTs6mC2YhKI4pi38Qvc0g1nM6osbBlvx8HTOVo098UwHhhzXB8jUzf
-# QkSS4JWKiL2ctmNPFTd8hgHrpgGwqcTv+WBwCyQCYETprxX2WRFMP+yTWdjYRYA=
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCBCtrcXLGzFtFbjWp0UK0VX
+# oOXnC6XVFCl+Sf2zLMXzaTALBgcqhkjOPQIBBQAERzBFAiAqdBWx5/UOWZC97RnH
+# ufre4nh7REQtDgK65YYBn6K6fwIhAIXOjVCC/ZrgkGynsAez1uOSOa7IclBKChNA
+# Rtxj/aHaoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
+# BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
+# dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
+# MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
+# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMzA0MjUxNVowLwYJ
+# KoZIhvcNAQkEMSIEIFX6D1k5ITZcEMx4MktA9VBGrY7jwqvuul0BfqNWaDoIMA0G
+# CSqGSIb3DQEBAQUABIICAHcTuJ6Dr7/QLI4uazU6YRcj9IAbYXb/zBijXxX+U5fN
+# VXqNBRVr3SzQxeqzLC0WuR4O2aO8KW9mrBcl3DMmG+eb9e+6Fvl5w7cGZ/pXImhD
+# NsUX/0VPFm+1JR9eMCCQk9UJydXvnkZ7/x0QJ+J+39JZvwfd83JdqnDjurvaSFB1
+# ReOYdzjkvGQ0Rc/7k0FJ9tdMfcfi67nFibtrho0FBygELZ4D4xXmmC05tcgF96ta
+# B6WYUrON5X6Kmg99Z7fD/rgFYY0lo50Wzal3LpsGlwxVRtlpoT0N6JE0aazEKspj
+# sqnGAMZTL2T3c7+NVwhfrRzew+ExHpSuCMvweP7ZPfx3LKVjP6I4Y5D3ml469xvR
+# gmqmdoX3MlaVzy3yibtpDFstPZScuXj7Su58iuWLVXqVGpSOZ8vmNq7BsVaQhhtI
+# yD+DpYNfhBcUM96zDDc1kvzxVwjQCoKFYOoHuELFDYSeeXlHiAW8h6P37WbCluA9
+# 3jORgssLkX21UGNLtDrvF0tSLFLfK1uRd7ZddHI9WMkIkUz+ZsnxvmKDNzGHY+dX
+# bjrwCKRSVyFgicoj++1RyOeDy7mZRFsB/qTiu61pcUJrjAsfhwOzAQw7nBUUG6sY
+# ZOIn9cEC3FlG88pXWnYvYDB0Wv+Tz1TJO/p8KkvOqHgiSU2u+DK4tvhS/yCfqA04
 # SIG # End signature block
