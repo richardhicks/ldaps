@@ -50,7 +50,7 @@
     Passes -KeepExisting to Update-DcLdapsCertificate.ps1 so other certificates in the NTDS service store are not removed. AD DS may continue to serve one of the other certificates, in which case event 2002 is logged on every run until they are removed. Requires Update-DcLdapsCertificate.ps1 version 2.0 or later.
 
 .PARAMETER ExpirationWarningDays
-    Passes -ExpirationWarningDays to Update-DcLdapsCertificate.ps1, which reports a warning when the selected certificate expires within this number of days. Specify 0 to disable the warning. If this parameter is not specified, the default in Update-DcLdapsCertificate.ps1 is used. Requires Update-DcLdapsCertificate.ps1 version 2.1 or later.
+    Passes -ExpirationWarningDays to Update-DcLdapsCertificate.ps1, which reports a warning when the selected certificate expires within this number of days. Specify 0 to disable the warning. If this parameter is not specified, the default in Update-DcLdapsCertificate.ps1 is used, which in version 2.2 and later is 14 days or 10 percent of the certificate's lifetime, whichever is less. Requires Update-DcLdapsCertificate.ps1 version 2.1 or later.
 
 .PARAMETER RequireValidSignature
     Terminates without making changes if Update-DcLdapsCertificate.ps1 does not have a valid signature. By default, only a warning is reported. A signature is valid if it was created by any publisher this computer trusts, not only the author of the script. The signature is checked when the task is registered, not each time the task runs.
@@ -99,7 +99,7 @@
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        2.1
+    Version:        2.2
     Creation Date:  September 21, 2026
     Last Updated:   December 23, 2026
     Author:         Richard Hicks
@@ -151,7 +151,7 @@ Param (
 $ErrorActionPreference = 'Stop'
 
 # Recorded in the transcript to identify which version of the script ran. Must match the version in the comment-based help.
-$ScriptVersion = '2.1'
+$ScriptVersion = '2.2'
 
 # Tests whether a certificate template with the specified name or display name exists in this domain controller's copy of Active Directory
 Function Test-CertificateTemplate {
@@ -497,6 +497,9 @@ Try {
     $StartupTrigger.Delay = $StartupDelay
     $DailyTrigger = New-ScheduledTaskTrigger -Daily -At $DailyTime -RandomDelay (New-TimeSpan -Minutes 60)
 
+    # New-ScheduledTaskTrigger saves the start time with a fixed UTC offset, so the task would run an hour early or late after a daylight saving time change. A start time without an offset is always local time.
+    $DailyTrigger.StartBoundary = (Get-Date -Date $DailyTime).ToString('s')
+
     # Action: run the update script with Windows PowerShell, bypassing execution policy and hiding the window. The update script enables verbose output itself so its transcript is complete without any additional parameters.
     $PowerShellPath = Join-Path -Path $env:SystemRoot -ChildPath 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
@@ -612,8 +615,8 @@ Finally {
 # SIG # Begin signature block
 # MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBNkzyAG2VW51JV
-# BHFU9Csioc0aaCBZ0YecOAxhsFHS7qCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCrBLL0RyHBDxjy
+# F+j/Zi04lK9PuOPbt1fFstv9mU1azaCCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -787,24 +790,24 @@ Finally {
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAlX4IUe0kStP6YOjb5l2av
-# PMeZnyIZvAthpi4a8Sl6JzALBgcqhkjOPQIBBQAERzBFAiAYN5eWgg6xlRn6aS65
-# 1HF3B23JZE6YVzsbg8dSsoLIUQIhAKxcm8Hb/uncz1SO1z51iwJ+fNY9P2EZHDA5
-# n6sOzlQqoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCU6KY0Yhbem26LDPapIVmv
+# ck/Fkaz1PXmBjcSBsXqSFzALBgcqhkjOPQIBBQAERzBFAiEA9Wmo1Zk61DpoEIZ9
+# e/JPEA44mIm0MAqwba53LpnmjEUCIBjpkWCPBvXV9rBN1Y0Wcejs7BghtDUs6k9V
+# z6uen3LXoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
 # BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
 # dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
 # MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
-# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMzIxNDc1MFowLwYJ
-# KoZIhvcNAQkEMSIEIOGPm5EbGbdGn45FigiX4BmXW2vuk4Ta7KkGIwS7UahrMA0G
-# CSqGSIb3DQEBAQUABIICABp6OIf2x+Uvea0eQ22LtalNvv3Mn4ROSQ4Ap3v7IxqJ
-# WuWOCiNzCtDP3zQF87jGoabBWtBZyXHUv5IuwjMlPzvlH4SuAFmQC09pQY1FrYRK
-# Vjst0wPZRpBytG6FFQTxE4P4Iqf5CQDvTueavSLgC5Tidd1g4YXg+qkLEuddZfVs
-# E+t9KETtq142g0iPsdnVb3J2cDMq0MFQSxhMEsftXMTVHY0HESXp10cAkTOxX56o
-# YGk7qjoRpcolLI2VEJjB1TnDCFW/YIWGs/JYTEyktyuOOZmrYWwX+EYnt47zCYVk
-# 01/+QX22imTiF7u9BrPUJk5X+D/keHx/06gcq6ASYFFtt2sBF2X9nMyW8tTV2aQd
-# zjAj/ntpODnWeYFaE/cKA0FgF7kytms9+J1N3wXQlMLWrHlWWFir8Xqc+Nb6y0BV
-# EiPK0oJDCagviEN9bBMOlHywIcReLEpa/tDfErqySVSZ/2u0OWaCx/UOS4H7Rca6
-# UMPwiT3UUI3MbX0dLiIIeReqhl4mzfbX/UrNTNL4xKwXLwKnYdlTQmzRGgVup8XT
-# b2/5dBXCFFeDCJ1pAPLuQspEi4m8x0382868amo+XkbF1JfS3QxTZ3/08byJoDkr
-# ZxOI0WEY6UQ8HWI8jTT0wJpMRD4lSMr3bYUm+PjE9KZ4Ez13Iof5MNYN7pWSLWZ+
+# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyNDAwMjQzMVowLwYJ
+# KoZIhvcNAQkEMSIEIAZojOJd/HwMfGgB+f/J+4GYztR5qm3tfBMHeGpn/05JMA0G
+# CSqGSIb3DQEBAQUABIICAB9ylt9POUMHJm4Y09oQISs7jrCTrgUgO7nQ1ilTsLQW
+# /iFSNS05mg7x9xG4aort0v7rdX4YC5ZDBM0WucQyYsJgkCvlYdvWB5EpcU75L6gP
+# caDJRqHBCqoyrkY3oQcYPg1UIHLv757Z24RqquZjCd3jrsevnQc33iAvDevTYLnG
+# L4UPbyG3yvaaB6lA79kyTi3QpqiAflG7MQv7z2nLey6UcRyecKTLlXrSPtBOTB30
+# wWjy9/H2V44ZVCnQWPYCa43zIdLYok4bAD/XuZSl8rVyAhuuhG3b4CUNJaycglE3
+# bJFH6zERx7z/GvI1Xvj+TLqtJDyphFVOGMeMMkD+JTTV0NV0EcgRS1ZlrIsilE8E
+# nKcJfleiowYvzTgAVLRKhBTyMRygNXVCW+3y3W1IsFK2XP2G/fNdOueM4ibS0Rke
+# 8UmkbH02kUL+uwiezeO0iFI5KHtjjbeAbCYH3Hrn4g/h423eX3l1ehE5OpP8whvE
+# 1McEDfS1bWlZlHLzTlljfpykseD9yLBX25qkclLxgzNkr6ahqVFoyEr68yfDAAJ+
+# SBwHP6NVbGF4XoE049l4yBLoovXz2jCpN/LCWPJYNVHGxsJy00bI5uJ6ZzYKspsA
+# Yt74mBfeoimtKNdrUQvcG2S4FIPpZDeAxD8kh0xYi3kO589WlZcxoz/HeaFoF1Ul
 # SIG # End signature block

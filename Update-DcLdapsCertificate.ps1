@@ -12,7 +12,7 @@
 
     - If a template name is specified, looks up the template in Active Directory and resolves it to its object identifier (OID). The lookup is performed on each run.
     - Searches the local machine personal certificate store for certificates issued from the specified template. Only certificates that are time valid, have an associated private key, include the Server Authentication enhanced key usage, contain the LDAPS service name in the subject alternative name, and pass chain validation, including an online revocation check, are considered. The private key is tested by performing a signing operation. If more than one certificate qualifies, the most recently issued one is selected.
-    - Warns if the selected certificate expires within the number of days specified by -ExpirationWarningDays, which indicates that autoenrollment is not renewing the certificate or that the renewed certificate does not qualify.
+    - Warns if the selected certificate expires within the number of days specified by -ExpirationWarningDays (by default, 14 days or 10 percent of the certificate's lifetime, whichever is less), which indicates that autoenrollment is not renewing the certificate or that the renewed certificate does not qualify.
     - Reads the certificates currently bound to the NTDS service store. If the selected certificate is already bound, the import step is skipped.
     - Imports the selected certificate into the NTDS service store and reads the store back to confirm the certificate was added. If verification fails, or the import is declined when using -Confirm, no existing certificates are removed.
     - Removes any other certificates from the NTDS service store unless -KeepExisting is specified.
@@ -24,7 +24,7 @@
 
     To prevent the log from being tampered with, permissions on %ProgramData%\RMHCI and %ProgramData%\RMHCI\PowerShell are set on each run to allow access by SYSTEM and Administrators only. Other scripts that write to these folders must run elevated.
 
-    Key outcomes are also written to the Application event log using the event source 'Update-DcLdapsCertificate', which is registered automatically on first run. The following event IDs are used:
+    Key outcomes are also written to the Application event log using the event source 'Update-DcLdapsCertificate', which is registered automatically on first run. If the event source cannot be registered, a warning is recorded in the transcript and the script continues. The following event IDs are used:
 
     1000 (Information) - New certificate imported into the NTDS service store and verified.
     1001 (Information) - Selected certificate is already bound to the NTDS service store. No import required.
@@ -53,7 +53,7 @@
     Keeps other certificates in the NTDS service store. By default, all certificates other than the selected certificate are removed. When more than one certificate is present, AD DS may continue to serve a certificate other than the selected one, such as one that expires later. If so, event 2002 is logged and the script exits with code 2 on every run until the other certificates are removed.
 
 .PARAMETER ExpirationWarningDays
-    The number of days before the selected certificate expires to begin reporting a warning. The default is 14. Specify 0 to disable the warning. Use a value shorter than the renewal period of the certificate template, otherwise the warning is reported before autoenrollment is due to renew the certificate. Certificates with a short lifetime may require a lower value.
+    The number of days before the selected certificate expires to begin reporting a warning. The default is 14 days or 10 percent of the certificate's lifetime, whichever is less. For example, the warning begins 14 days before a one-year certificate expires and about 1.4 days before a 14-day certificate expires. A specified value is used as is, regardless of the certificate's lifetime. Specify 0 to disable the warning. Use a value shorter than the renewal period of the certificate template, otherwise the warning is reported before autoenrollment is due to renew the certificate.
 
 .INPUTS
     None.
@@ -89,7 +89,7 @@
     https://www.richardhicks.com/
 
 .NOTES
-    Version:        2.1
+    Version:        2.2
     Creation Date:  September 21, 2026
     Last Updated:   December 23, 2026
     Author:         Richard Hicks
@@ -122,6 +122,7 @@ Param (
 
     [switch]$KeepExisting,
 
+    # When not specified, the default is reduced for certificates with a short lifetime
     [ValidateRange(0, 3650)]
     [int]$ExpirationWarningDays = 14
 
@@ -137,7 +138,7 @@ If (-not $PSBoundParameters.ContainsKey('Verbose')) {
 }
 
 # Recorded in the transcript to identify which version of the script ran. Must match the version in the comment-based help.
-$ScriptVersion = '2.1'
+$ScriptVersion = '2.2'
 
 # Event source used for Application event log entries
 $EventSource = 'Update-DcLdapsCertificate'
@@ -274,7 +275,38 @@ namespace Rmhci
 
 }
 
-# Returns the thumbprint, subject, and expiration date of each certificate in a service's personal certificate store
+# Returns a name that identifies a certificate in messages. Certificates issued from some templates, such as Kerberos Authentication, have no subject, so the first DNS name in the subject alternative name is used instead.
+Function Get-CertificateDisplayName {
+
+    [CmdletBinding()]
+    [OutputType([string])]
+
+    Param (
+
+        [Parameter(Mandatory)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+
+    )
+
+    If ($Certificate.Subject) {
+
+        Return $Certificate.Subject
+
+    }
+
+    $DnsName = $Certificate.DnsNameList | Select-Object -First 1
+
+    If ($DnsName.Unicode) {
+
+        Return "DNS=$($DnsName.Unicode)"
+
+    }
+
+    Return 'no subject'
+
+}
+
+# Returns the thumbprint, display name, and expiration date of each certificate in a service's personal certificate store
 Function Get-ServiceStoreCertificate {
 
     [CmdletBinding()]
@@ -301,9 +333,9 @@ Function Get-ServiceStoreCertificate {
 
             [PSCustomObject]@{
 
-                Thumbprint = $StoreCertificate.Thumbprint
-                Subject    = $StoreCertificate.Subject
-                NotAfter   = $StoreCertificate.NotAfter
+                Thumbprint  = $StoreCertificate.Thumbprint
+                DisplayName = Get-CertificateDisplayName -Certificate $StoreCertificate
+                NotAfter    = $StoreCertificate.NotAfter
 
             }
 
@@ -674,13 +706,24 @@ $TranscriptStarted = $false
 # The Finally block guarantees the transcript is stopped whether the script completes normally or terminates with an error
 Try {
 
-    # Register the event log source on first run, before anything else, so any later failure can be recorded. Skipped during a -WhatIf run because no changes are made.
+    # Register the event log source on first run, before anything else, so any later failure can be recorded. Skipped during a -WhatIf run because no changes are made. A failure must not interrupt the certificate update, so it is reported once the transcript has started. New-EventLog does not support -WhatIf or -Confirm.
     $SourceRegistered = $false
+    $SourceError = $null
 
-    If (-not $WhatIfPreference -and -not [System.Diagnostics.EventLog]::SourceExists($EventSource)) {
+    Try {
 
-        New-EventLog -LogName Application -Source $EventSource -Confirm:$false
-        $SourceRegistered = $true
+        If (-not $WhatIfPreference -and -not [System.Diagnostics.EventLog]::SourceExists($EventSource)) {
+
+            New-EventLog -LogName Application -Source $EventSource -ErrorAction Stop
+            $SourceRegistered = $true
+
+        }
+
+    }
+
+    Catch {
+
+        $SourceError = $_.Exception.Message
 
     }
 
@@ -714,6 +757,12 @@ Try {
     If ($SourceRegistered) {
 
         Write-Verbose "Registered event log source '$EventSource' in the Application log."
+
+    }
+
+    If ($SourceError) {
+
+        Write-Warning "Unable to register event log source '$EventSource'. Events may not be written to the Application event log. $SourceError"
 
     }
 
@@ -780,6 +829,7 @@ Try {
     $Candidates = @(ForEach ($Certificate in $TemplateCertificates) {
 
         $Reasons = @()
+        $CertificateName = Get-CertificateDisplayName -Certificate $Certificate
 
         If (-not $Certificate.HasPrivateKey) { $Reasons += 'no private key' }
         ElseIf (-not (Test-PrivateKey -Certificate $Certificate)) { $Reasons += 'private key is missing or unusable' }
@@ -815,14 +865,14 @@ Try {
 
         If ($Reasons.Count -eq 0) {
 
-            Write-Verbose "Certificate $($Certificate.Thumbprint) ($($Certificate.Subject), expires $($Certificate.NotAfter)) meets all requirements."
+            Write-Verbose "Certificate $($Certificate.Thumbprint) ($CertificateName, expires $($Certificate.NotAfter)) meets all requirements."
             $Certificate
 
         }
 
         Else {
 
-            $Rejection = "Certificate $($Certificate.Thumbprint) ($($Certificate.Subject), expires $($Certificate.NotAfter)) rejected: $($Reasons -join '; ')."
+            $Rejection = "Certificate $($Certificate.Thumbprint) ($CertificateName, expires $($Certificate.NotAfter)) rejected: $($Reasons -join '; ')."
             Write-Verbose $Rejection
             $Rejections += $Rejection
 
@@ -847,16 +897,27 @@ Try {
 
     # Certificate details used throughout the rest of the script
     $NewThumbprint = $NewCertificate.Thumbprint
-    $NewSubject = $NewCertificate.Subject
+    $NewName = Get-CertificateDisplayName -Certificate $NewCertificate
     $NewNotAfter = $NewCertificate.NotAfter
 
-    Write-Verbose "Selected certificate $NewThumbprint ($NewSubject) expiring $NewNotAfter."
+    Write-Verbose "Selected certificate $NewThumbprint ($NewName) expiring $NewNotAfter."
+
+    # The default is 14 days or 10 percent of the certificate's lifetime, whichever is less. Otherwise, a certificate with a lifetime of 14 days or less would always be reported as expiring soon. A value specified by the user is not changed.
+    $WarningDays = $ExpirationWarningDays
+
+    If (-not $PSBoundParameters.ContainsKey('ExpirationWarningDays')) {
+
+        $WarningDays = [math]::Min([double]$ExpirationWarningDays, ($NewNotAfter - $NewCertificate.NotBefore).TotalDays * 0.1)
+
+    }
+
+    Write-Verbose "Expiration warning threshold is $([math]::Round($WarningDays, 1)) day(s)."
 
     # Autoenrollment should renew the certificate well before it expires. Warn if that has not happened, because the remaining checks succeed until the certificate expires. Any rejected certificates are included because a renewed certificate that does not qualify has the same effect.
-    If ($ExpirationWarningDays -gt 0 -and $NewNotAfter -le $Now.AddDays($ExpirationWarningDays)) {
+    If ($WarningDays -gt 0 -and $NewNotAfter -le $Now.AddDays($WarningDays)) {
 
         $DaysRemaining = [math]::Floor(($NewNotAfter - $Now).TotalDays)
-        $ExpirationMessage = "Certificate $NewThumbprint ($NewSubject) expires $NewNotAfter ($DaysRemaining full day(s) remaining), and no newer certificate issued from template $TemplateLabel qualifies. Verify that autoenrollment is renewing the certificate."
+        $ExpirationMessage = "Certificate $NewThumbprint ($NewName) expires $NewNotAfter ($DaysRemaining full day(s) remaining), and no newer certificate issued from template $TemplateLabel qualifies. Verify that autoenrollment is renewing the certificate."
 
         If ($Rejections.Count -gt 0) {
 
@@ -890,7 +951,7 @@ Try {
 
         ForEach ($ExistingCertificate in $ExistingCertificates) {
 
-            Write-Verbose "  $($ExistingCertificate.Thumbprint) ($($ExistingCertificate.Subject), expires $($ExistingCertificate.NotAfter))"
+            Write-Verbose "  $($ExistingCertificate.Thumbprint) ($($ExistingCertificate.DisplayName), expires $($ExistingCertificate.NotAfter))"
 
         }
 
@@ -906,7 +967,7 @@ Try {
     # Import the new certificate unless it is already bound
     If ($IsBound) {
 
-        Write-ScriptEvent -EventId 1001 -EntryType Information -Message "Certificate $NewThumbprint ($NewSubject, expires $NewNotAfter) is already bound to the $ServiceName service store. No import required."
+        Write-ScriptEvent -EventId 1001 -EntryType Information -Message "Certificate $NewThumbprint ($NewName, expires $NewNotAfter) is already bound to the $ServiceName service store. No import required."
 
     }
 
@@ -914,7 +975,7 @@ Try {
 
         Write-Verbose "Certificate $NewThumbprint is not bound to the $ServiceName service store and will be imported."
 
-        If ($PSCmdlet.ShouldProcess("$ServiceName service certificate store", "Import certificate $NewThumbprint ($NewSubject)")) {
+        If ($PSCmdlet.ShouldProcess("$ServiceName service certificate store", "Import certificate $NewThumbprint ($NewName)")) {
 
             Add-ServiceStoreCertificate -ServiceName $ServiceName -Certificate $NewCertificate
 
@@ -928,7 +989,7 @@ Try {
 
             }
 
-            Write-ScriptEvent -EventId 1000 -EntryType Information -Message "Certificate $NewThumbprint ($NewSubject, expires $NewNotAfter) was imported into the $ServiceName service store and verified."
+            Write-ScriptEvent -EventId 1000 -EntryType Information -Message "Certificate $NewThumbprint ($NewName, expires $NewNotAfter) was imported into the $ServiceName service store and verified."
             $Imported = $true
             $IsBound = $true
 
@@ -1016,7 +1077,7 @@ Try {
 
             If ($ServedCertificate.Thumbprint -eq $NewThumbprint) {
 
-                Write-ScriptEvent -EventId 1003 -EntryType Information -Message "LDAPS on $DcFqdn is serving certificate $NewThumbprint ($NewSubject, expires $NewNotAfter)."
+                Write-ScriptEvent -EventId 1003 -EntryType Information -Message "LDAPS on $DcFqdn is serving certificate $NewThumbprint ($NewName, expires $NewNotAfter)."
 
             }
 
@@ -1035,7 +1096,7 @@ Try {
 
                 }
 
-                Write-ScriptEvent -EventId 2002 -EntryType Warning -Message "LDAPS on $DcFqdn is serving certificate $($ServedCertificate.Thumbprint) ($($ServedCertificate.Subject), expires $($ServedCertificate.NotAfter)) rather than $NewThumbprint. $ServedReason"
+                Write-ScriptEvent -EventId 2002 -EntryType Warning -Message "LDAPS on $DcFqdn is serving certificate $($ServedCertificate.Thumbprint) ($(Get-CertificateDisplayName -Certificate $ServedCertificate), expires $($ServedCertificate.NotAfter)) rather than $NewThumbprint. $ServedReason"
                 $ExitCode = 2
 
             }
@@ -1127,8 +1188,8 @@ Exit $ExitCode
 # SIG # Begin signature block
 # MIIk7AYJKoZIhvcNAQcCoIIk3TCCJNkCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAKcylpg75O0jQ6
-# BLmE3B9UVPeisGkTxjSKiN64oROp96CCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCFjJMOdR+9OZsA
+# CPjlpRXi/OyBFg2Wo8vEI5XW9/4rK6CCH6YwggWNMIIEdaADAgECAhAOmxiO+dAt
 # 5+/bUOIIQBhaMA0GCSqGSIb3DQEBDAUAMGUxCzAJBgNVBAYTAlVTMRUwEwYDVQQK
 # EwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xJDAiBgNV
 # BAMTG0RpZ2lDZXJ0IEFzc3VyZWQgSUQgUm9vdCBDQTAeFw0yMjA4MDEwMDAwMDBa
@@ -1302,24 +1363,24 @@ Exit $ExitCode
 # IEc0IENvZGUgU2lnbmluZyBSU0E0MDk2IFNIQTM4NCAyMDIxIENBMQIQDsYrSCrm
 # UJuvTRscProh/zANBglghkgBZQMEAgEFAKCBhDAYBgorBgEEAYI3AgEMMQowCKAC
 # gAChAoAAMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisGAQQBgjcCAQsx
-# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAMk3h4HmCSUutFPwcjCZZW
-# SwCm+uwimcDSNtnZyCs8JjALBgcqhkjOPQIBBQAERzBFAiEAhfwYHnec+SvyIDLY
-# YPTPezqXesWy1Obi7ScCwNhbC7MCIHOm832ys/HDbQDxJ5aU3XG2UueZK54wmXIR
-# jiVgaZpGoYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
+# DjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCCuZ2V2A+OoJYWsWzhcmhmE
+# 4KAvFm47AzoTPdpvOgrk5DALBgcqhkjOPQIBBQAERzBFAiAUINzt8wHmH++lSGou
+# m3wm02YMdfQNw/9pBTWnOpW3AAIhAIYR9N6hX7WRRxA4ZjOH2N5bP+lO0O1nuAZU
+# MZrJajsloYIDJjCCAyIGCSqGSIb3DQEJBjGCAxMwggMPAgEBMH0waTELMAkGA1UE
 # BhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYDVQQDEzhEaWdpQ2Vy
 # dCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNIQTI1NiAyMDI1IENB
 # MQIQCE/cM09+RU7bww+P+ZIYNTANBglghkgBZQMEAgEFAKBpMBgGCSqGSIb3DQEJ
-# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMzIxNDc1MFowLwYJ
-# KoZIhvcNAQkEMSIEIP7u2UfzijOgZBPs5JfVJZqFf9OrgGw8oruRvWQpBH/HMA0G
-# CSqGSIb3DQEBAQUABIICABKZy/sqfyrS6+kI+YsHsSf5gnbzyHSF2Y1G7U9Amimn
-# YvR4GJHFajgu+73RrcZ9UszCeOoBt9AqZBXbfHItapPhP9u8jyaJDd7t6Y1JGjlB
-# yu6GPHoiqSMJtAiP2zmyd91dg2GF6DZifdSw18QMB7rhHJgX7l0wKhaOlzMUvSgh
-# P6IoKUM+yW/JAOnZ2CJVSRpzPwt9UZQdr6VBkiZyCmwNvnJhbU+2vAbv0aJpecd0
-# EZCY3wd+mMkN3bjgMYkq/KqvjzBmvypFJsygkhN6Nc4KGJhHsrhCOnSjuPQWG7K+
-# X2Al+TlmPlHwYF9+7E1IN3HJgv6bSlR4pynT6SKEuUOcvGGs3iwQiYnnPO8rTuiD
-# azTXjlHbeeP3Qg67E38LJrRikI6gTuSSLlF3aiyDWxFs2Q8naWE5Tvckjpi4HKWk
-# 7NXzFkCxvvk7jLz9n8YRH0LOXkGDts13Hp4YyM8HccqkWsI5AC/Y0CMKCMBuXUtH
-# XCkb8+g+NLFkH+BT4bXfGLIy1DgJ4ZJOdSEZPPXU7z9pBsTG49fo1FPiRA1yxuL4
-# OwyiSMAdg9z9zo7CnZ7QWZ91FqyZE79fseeA4la7c74181Iae8tc0+KhlrAJ8jKK
-# j3X+XzvrMMFz57iGZysHKs70we7/VHXhW3dmzeybvoJ9hD7JReXV65YwoXUCFqZK
+# AzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyNDAwMjQzMlowLwYJ
+# KoZIhvcNAQkEMSIEIKCmSwrW0uYXRbSX9ul4kh2j5VyJyACZAawav9owwKBuMA0G
+# CSqGSIb3DQEBAQUABIICABu3OUw7QAW4RGOPigpvZCvJZyLBPrJzuUtML0XD34jo
+# 3H+RIIwhXVazTvpl8Gok+NkebQYC+r/4E8zKeBn7KTEEcAUWw3pwtOxH027EFCpZ
+# yT2D7I6UjXXFMQm5b4AECDpWaDLBCK5H0nM9Xk7qZM6BAxIO7VJS4OES+RVwo/A2
+# UVVAtXZDeX9BPN0yzwgrRsL0b2Ai7i1yTR8QtvOcj4E5r/g5DYyop0zfCit54Fx6
+# DDT7VYpqPlJYRgRpAw6GXSvGceODUeqn/u/9TUwiAarovLe6a4uZ53LiiEZJxMMC
+# d9iAPxZg1h7DJeHB1QU6Fv8Bu8JkJpMPdoyf48VD1o6La1+jP+H0vlUjfdfDvlMu
+# +4gZ8F/QGXpel8/sWrtwVm2cCQc9bpKWuJcsvXyL2exIMoBORThlKyNVRb1FIMm0
+# 3i9h01aRA5A2HGIzFP3iumwDWdTTRozWpv0EDl/n3/lFwHyssBCMRuhtIePuVtjr
+# bE1HlUE8w+RlhpyMxszwbHkW/jJlB8h0dIXCKwUZh5/tE7DsMaOHdC/l8XczeTy4
+# viGYWb01bsf2eIqS/x5HSLWEc5Zf90wbc3hCG3BnqrhmyKQP97D+xiAVGlPdhDge
+# jsAppiNDPBBJnWZu0UQY3N8yEYi+PVX5SkR7UmFQyNygpiPeskTvpLlX+RuB1y4r
 # SIG # End signature block
