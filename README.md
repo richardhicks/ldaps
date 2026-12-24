@@ -73,13 +73,13 @@ Binds the most recently issued valid certificate from a specified certificate te
 | `TemplateOid` | Yes, unless `TemplateName` is used | OID of the certificate template used to issue the LDAPS certificate. Find it in the Certificate Templates console (`certtmpl.msc`) on the Extensions tab of the template under Certificate Template Information |
 | `LdapsServiceName` | Yes | Fully qualified DNS name clients use to connect to the load balanced LDAPS service, for example `ldaps.lab.richardhicks.net`. Only certificates that include this name in the subject alternative name are considered. Specify internationalized names in Punycode format |
 | `KeepExisting` | No | Keeps other certificates in the NTDS service store. By default, all certificates other than the selected certificate are removed. When more than one certificate is present, AD DS may continue to serve another certificate, such as one that expires later. If so, event 2002 is logged and the script exits with code 2 on every run until the other certificates are removed |
-| `ExpirationWarningDays` | No | Number of days before the selected certificate expires to begin reporting a warning. Defaults to 14. Specify 0 to disable the warning. Use a value shorter than the template's renewal period, otherwise the warning is reported before autoenrollment is due to renew the certificate. Certificates with a short lifetime may require a lower value |
+| `ExpirationWarningDays` | No | Number of days before the selected certificate expires to begin reporting a warning. Defaults to 14 days or 10 percent of the certificate's lifetime, whichever is less. For example, the warning begins 14 days before a one-year certificate expires and about 1.4 days before a 14-day certificate expires. A specified value is used as is, regardless of the certificate's lifetime. Specify 0 to disable the warning. Use a value shorter than the template's renewal period, otherwise the warning is reported before autoenrollment is due to renew the certificate |
 
 ### What the Script Does
 
 1. Verifies the computer is a domain controller and, if a template name was specified, resolves it to its OID. The script terminates if the template is not found, if more than one template has the same display name, or if it is a version 1 template
 2. Searches the local machine personal certificate store for certificates issued from the template and evaluates each one. A certificate qualifies only if it is time valid, has a private key that passes a signing test, includes the Server Authentication enhanced key usage, contains the LDAPS service name in the subject alternative name, and passes chain validation, including an online revocation check
-3. Selects the most recently issued qualifying certificate. If no certificate qualifies, the script terminates before making any changes. If the selected certificate expires within the number of days specified by `-ExpirationWarningDays`, a warning is reported
+3. Selects the most recently issued qualifying certificate. If no certificate qualifies, the script terminates before making any changes. If the selected certificate expires within the expiration warning period (see `-ExpirationWarningDays`), a warning is reported
 4. Reads the certificates currently bound to the NTDS service store. If the selected certificate is already bound, the import step is skipped
 5. Imports the selected certificate into the NTDS service store and reads the store back to confirm it was added. If verification fails, or the import is declined when using `-Confirm`, no existing certificates are removed
 6. Removes any other certificates from the NTDS service store unless `-KeepExisting` is specified. Certificates and private keys in the local machine store are not affected
@@ -100,9 +100,9 @@ When run by the scheduled task, the exit code is shown as the task's last run re
 
 ### Logging
 
-A transcript of each run, including `-WhatIf` runs, is written to `%ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log`. It records each certificate evaluated and why it was accepted or rejected, the contents of the NTDS service store before any change, each decision made, and a completion summary. The log file is overwritten on each run.
+A transcript of each run, including `-WhatIf` runs, is written to `%ProgramData%\RMHCI\PowerShell\Update-DcLdapsCertificate.log`. It records each certificate evaluated and why it was accepted or rejected, the contents of the NTDS service store before any change, each decision made, and a completion summary. Certificates that have no subject, such as those issued from the default Kerberos Authentication template, are identified by the first DNS name in the subject alternative name. The log file is overwritten on each run.
 
-Key outcomes are also written to the Application event log using the event source `Update-DcLdapsCertificate`, which is registered automatically on first run. Transcript entries carry the same event ID so the two logs can be correlated.
+Key outcomes are also written to the Application event log using the event source `Update-DcLdapsCertificate`, which is registered automatically on first run. If the event source cannot be registered, a warning is recorded in the transcript and the script continues. Transcript entries carry the same event ID so the two logs can be correlated.
 
 | Event ID | Level | Meaning |
 |----------|-------|---------|
@@ -154,7 +154,7 @@ Installs `Update-DcLdapsCertificate.ps1` in a protected folder and registers a s
 | `ScriptPath` | No | Path to `Update-DcLdapsCertificate.ps1`, or to the folder that contains it. Defaults to the same folder as this script |
 | `TaskName` | No | Name of the scheduled task. Defaults to `Update DC LDAPS Certificate` |
 | `KeepExisting` | No | Passes `-KeepExisting` to `Update-DcLdapsCertificate.ps1` so other certificates in the NTDS service store are not removed |
-| `ExpirationWarningDays` | No | Passes `-ExpirationWarningDays` to `Update-DcLdapsCertificate.ps1`. If not specified, the default in that script is used |
+| `ExpirationWarningDays` | No | Passes `-ExpirationWarningDays` to `Update-DcLdapsCertificate.ps1`. If not specified, the default in that script is used, which is 14 days or 10 percent of the certificate's lifetime, whichever is less |
 | `RequireValidSignature` | No | Terminates without making changes if `Update-DcLdapsCertificate.ps1` does not have a valid signature. By default, only a warning is reported |
 | `EnableAutoEnrollmentLogging` | No | Enables detailed autoenrollment logging in the Application log by setting the `AEEventLogLevel` registry value to 0. This machine-wide setting is useful for troubleshooting but is not required for the task to work |
 
@@ -177,7 +177,7 @@ A transcript of each run is written to `%ProgramData%\RMHCI\PowerShell\Register-
 |---------|------|---------|
 | Certificate installation | One minute after event ID 1006 is logged for a machine certificate with the Server Authentication enhanced key usage. This event is logged for both new and renewed certificates | Binds a new certificate as soon as it is installed. The delay allows autoenrollment to finish writing the certificate and private key |
 | Startup | Five minutes after the domain controller starts | Retries an update that was missed or failed |
-| Daily | Between 3:00 AM and 4:00 AM local time | Retries an update that was missed or failed, for example because a CRL was temporarily unreachable |
+| Daily | Between 3:00 AM and 4:00 AM local time, including after daylight saving time changes | Retries an update that was missed or failed, for example because a CRL was temporarily unreachable |
 
 Only one instance runs at a time, with a 30 minute execution time limit. If the task is triggered while it is already running, the new run is queued.
 
@@ -228,26 +228,36 @@ Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Update
 (Get-ChildItem -Path HKLM:\SOFTWARE\Microsoft\Cryptography\Services\NTDS\SystemCertificates\My\Certificates).PSChildName
 ```
 
-## Upgrading from Version 2.0
+## Upgrading from Version 2.1
 
-Run the version 2.1 `Register-DcLdapsCertificateTask.ps1` on each domain controller with both 2.1 scripts in the same folder. Specify the same parameters used originally, including `-TaskName` and `-KeepExisting` if they were used.
+Run the version 2.2 `Register-DcLdapsCertificateTask.ps1` on each domain controller with both 2.2 scripts in the same folder. This is required to update the installed copy of `Update-DcLdapsCertificate.ps1` and to correct the daily trigger. Specify the same parameters used originally, including `-TaskName`, `-KeepExisting`, and `-ExpirationWarningDays` if they were used.
 
 Changes to be aware of:
 
-- **Expiration warning.** `Update-DcLdapsCertificate.ps1` now logs event 2005 and returns exit code 2 when the selected certificate expires within 14 days. Add event 2005 to any monitoring, and use `-ExpirationWarningDays` to change the number of days.
+- **First run failure.** `Update-DcLdapsCertificate.ps1` versions 2.0 and 2.1 fail with the error "A parameter cannot be found that matches parameter name 'Confirm'" on any domain controller where the event source is not already registered. This is fixed in version 2.2. No cleanup is required on domain controllers where the script failed.
+- **Event source registration.** If the event source cannot be registered, the script now reports a warning and continues to update the certificate.
+- **Expiration warning.** The default is now 14 days or 10 percent of the certificate's lifetime, whichever is less. Previously, a certificate with a lifetime of 14 days or less logged event 2005 and returned exit code 2 on every run. If you specified `-ExpirationWarningDays` only to avoid this, you can now omit it.
+- **Daily trigger.** The task now runs between 3:00 AM and 4:00 AM local time all year. Previously, the run time shifted by one hour after a daylight saving time change.
+- **Certificate names.** Certificates that have no subject are now identified by DNS name in the transcript and event log, rather than by a blank name.
+
+## Upgrading from Version 2.0
+
+Follow the instructions in [Upgrading from Version 2.1](#upgrading-from-version-21). In addition to the changes listed there, be aware of the following:
+
+- **Expiration warning.** `Update-DcLdapsCertificate.ps1` now logs event 2005 and returns exit code 2 when the selected certificate expires soon. Add event 2005 to any monitoring, and use `-ExpirationWarningDays` to change the number of days.
 - **Signature requirement.** Use `-RequireValidSignature` to prevent `Register-DcLdapsCertificateTask.ps1` from installing a script that does not have a valid signature.
 - **Script version.** The version of `Update-DcLdapsCertificate.ps1` is now recorded in its transcript.
 
 ## Upgrading from Version 1.x
 
-Run the version 2.1 `Register-DcLdapsCertificateTask.ps1` on each domain controller with both 2.1 scripts in the same folder. It replaces the existing task if the task name is the same. If you used a custom task name, specify it again with `-TaskName`.
+Run the version 2.2 `Register-DcLdapsCertificateTask.ps1` on each domain controller with both 2.2 scripts in the same folder. It replaces the existing task if the task name is the same. If you used a custom task name, specify it again with `-TaskName`.
 
 Changes to be aware of:
 
 - **No module dependency.** The ServiceCertStore module is no longer used and can be uninstalled if nothing else requires it.
 - **Template name support.** Use `-TemplateName` instead of `-TemplateOid` if you prefer. Existing commands that name the `-TemplateOid` parameter continue to work.
 - **Exit code 2.** `Update-DcLdapsCertificate.ps1` now returns exit code 2 when it completes with a problem. Update any monitoring that depends on the exit code.
-- **Expiration warning.** `Update-DcLdapsCertificate.ps1` logs event 2005 and returns exit code 2 when the selected certificate expires within 14 days. Add event 2005 to any monitoring, and use `-ExpirationWarningDays` to change the number of days.
+- **Expiration warning.** `Update-DcLdapsCertificate.ps1` logs event 2005 and returns exit code 2 when the selected certificate expires within 14 days or 10 percent of its lifetime, whichever is less. Add event 2005 to any monitoring, and use `-ExpirationWarningDays` to change the number of days.
 - **Certificate selection.** The most recently issued certificate is selected, rather than the one with the latest expiration date.
 - **Additional triggers.** The task now runs at startup and daily as well as when a certificate is installed.
 - **Script location.** The task runs a copy of `Update-DcLdapsCertificate.ps1` in `%ProgramFiles%\RMHCI\Scripts` rather than the original file.
